@@ -14,6 +14,7 @@ import torch
 from grounding.representation.encoders.against_wall import AgainstTheWall
 from grounding.representation.encoders.color import ColorConcept
 from grounding.representation.encoders.isolation import Isolated
+from grounding.representation.label_map import map_label
 from grounding.representation.vocabulary import ROOM_CONCEPTS, Vocabulary
 
 __all__ = ["build_scene_features", "CATEGORY_LOGIT_SCALE", "CATEGORY_NORM",
@@ -37,7 +38,8 @@ def category_scores(category_concept, name, *, logit_scale=None, norm=None):
     """Category evidence for one head word over the scene's objects."""
     logit_scale = CATEGORY_LOGIT_SCALE if logit_scale is None else logit_scale
     norm = CATEGORY_NORM if norm is None else norm
-    scores = category_concept.forward(name, logit_scale=logit_scale)
+    # The head goes through the same label map as the objects' labels
+    scores = category_concept.forward(map_label(name), logit_scale=logit_scale)
     if norm == "peak":
         return scores / scores.max().clamp_min(torch.finfo(scores.dtype).tiny)
     if norm == "sum":

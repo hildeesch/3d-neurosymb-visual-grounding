@@ -33,6 +33,8 @@ from grounding.data.splits import VIEW_DEPENDENT_TOKENS
 from grounding.paths import REPO_ROOT
 from grounding.resolution import engine, tracing
 from grounding.representation.encoders.ordinal import membership
+from grounding.representation import build as category_build
+from grounding.representation.label_map import current_column, map_labels
 from grounding.resolution.failure_analysis import (
     CATEGORIES, EVIDENCE_CATEGORIES, classify, colour_words, dropped_cues)
 from grounding.resolution.stage2 import (_EXEC_ERRORS, bind_multiplicity,
@@ -147,7 +149,10 @@ def main() -> int:
         except (FileNotFoundError, KeyError):
             stats["scene_missing"] += len(group)
             continue
-        labels = list(scene["inst_labels"])
+        raw_labels = list(scene["inst_labels"])
+        # Classes as the category encoder sees them (ScanNet's cleaned names
+        # unless GROUNDING_CATEGORY_LABELS=raw); hard/easy keeps the raw labels
+        labels = map_labels(raw_labels)
         obj_ids = [int(i) for i in scene["obj_ids"]]
         programs = [r["json_obj"] for r in group if r.get("json_obj")]
         wanted = set()
@@ -169,9 +174,10 @@ def main() -> int:
                 stats["target_not_candidate"] += 1
                 continue
             target = obj_ids.index(target_id)
-            n_same = labels.count(labels[target])
+            n_same = raw_labels.count(raw_labels[target])
             rec = {"key": row_key(row), "scan_id": scan_id, "target_id": target_id,
                    "sentence": sentence, "target_label": labels[target],
+                   "target_raw_label": raw_labels[target],
                    "n_same_class": n_same, "hard": n_same > 2,
                    "view_dependent": view_dependent(sentence),
                    "colour_words": colour_words(sentence)}
@@ -190,6 +196,7 @@ def main() -> int:
                 continue
             pred = int(torch.argmax(score))
             rec["pred_id"], rec["pred_label"] = obj_ids[pred], labels[pred]
+            rec["pred_raw_label"] = raw_labels[pred]
             cat = next((f for f in top if f["kind"] == "cat"), None)
             rec["head"] = program.get("category")
             rec["target_membership"] = (None if cat is None else
@@ -224,7 +231,11 @@ def main() -> int:
 def summarise(records, stats, args):
     n = len(records)
     fails = [r for r in records if not r["correct"]]
-    report = {"parses": args.parses, "tree": args.tree, "n_rows": n,
+    report = {"parses": args.parses, "tree": args.tree,
+              "category_labels": current_column(),
+              "category_logit_scale": category_build.CATEGORY_LOGIT_SCALE,
+              "category_norm": category_build.CATEGORY_NORM,
+              "n_rows": n,
               "n_correct": n - len(fails), "accuracy": pct(n - len(fails), n),
               "n_failures": len(fails), "excluded": dict(stats), "categories": {}}
 
@@ -346,7 +357,7 @@ def oracle_summary(records, fails):
 
 def write_failures(path, records):
     cols = ["key", "scan_id", "target_id", "pred_id", "category", "target_label",
-            "pred_label", "head", "n_same_class", "hard", "view_dependent", "sentence",
+            "pred_label", "target_raw_label", "pred_raw_label", "head", "n_same_class", "hard", "view_dependent", "sentence",
             "against", "decisive", "against_tags", "factors", "dropped_cues",
             "colour_words", "target_membership", "oracle_correct", "program"]
     with open(path, "w", newline="", encoding="utf-8") as fh:

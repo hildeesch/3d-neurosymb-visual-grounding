@@ -24,6 +24,7 @@ from grounding.representation.encoders.view import Behind, Front, Left, Right
 from grounding._vendor.lasp.eval_helper import get_all_categories, get_all_relations
 
 from grounding.representation.build import build_scene_features
+from grounding.representation.label_map import with_mapped_labels
 from grounding.representation.encoders.against_wall import AgainstTheWall
 from grounding.representation.encoders.isolation import Isolated
 from grounding.representation.features import get_all_colors
@@ -120,8 +121,10 @@ def get_all_features(
     label_type: str,
 ):
     scan_data = dataset.scans[scan_id]
+    # Heads are matched against ScanNet's cleaned class names (label_map); the
+    # same names define same-category peers for isolation
     category_concept = CategoryConcept(
-        scan_data,
+        with_mapped_labels(scan_data) if label_type == "gt" else scan_data,
         label_type=label_type,
     )
 

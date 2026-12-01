@@ -1,9 +1,18 @@
 """Category evidence: logit scale and peak normalisation."""
+import pytest
 import torch
 
+from grounding.representation import label_map
 from grounding.representation import build
 from grounding.resolution import resolver
 from grounding.resolution.config import DEFAULT_RESOLVER
+
+
+@pytest.fixture(autouse=True)
+def raw_labels(monkeypatch):
+    """These tests use raw labels; the ScanNet label map has its own tests."""
+    monkeypatch.setattr(label_map, "LABEL_COLUMN", "raw")
+
 
 COS = torch.tensor([0.95, 0.95, 0.90, 0.60])     # head word vs each object's label
 

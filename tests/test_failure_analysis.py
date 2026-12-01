@@ -4,11 +4,20 @@ import json
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from grounding.representation import label_map
 from grounding.resolution import resolver
 from grounding.resolution.failure_analysis import (classify, colour_words,
                                                    dropped_cues, program_cues)
+
+
+@pytest.fixture(autouse=True)
+def raw_labels(monkeypatch):
+    """These tests use raw labels; the ScanNet label map has its own tests."""
+    monkeypatch.setattr(label_map, "LABEL_COLUMN", "raw")
+
 
 LABELS = ["chair", "chair", "chair", "table", "armchair"]
 

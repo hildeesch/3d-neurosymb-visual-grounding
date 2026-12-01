@@ -39,6 +39,7 @@ __all__ = [
     "SPLITS_PATH",
     "SPLITS_DEV_PATH",
     "SCENE_EXTENTS",
+    "SCANNET_LABEL_MAP",
     "resolve_under_root",
 ]
 
@@ -62,6 +63,9 @@ SRC = REPO_ROOT / "src"
 DATA = REPO_ROOT / "data"
 RAW = DATA / "raw"
 BENCHMARK = DATA / "benchmark"
+# ScanNet's raw label -> cleaned class table (scannetv2-labels.combined.tsv).
+# Part of the ScanNet release, so it sits with the other upstream data, untracked.
+SCANNET_LABEL_MAP = RAW / "scannetv2-labels.combined.tsv"
 CORPORA = DATA / "corpora"
 ROLLOUTS = DATA / "rollouts"
 DISTILLED = DATA / "distilled"
