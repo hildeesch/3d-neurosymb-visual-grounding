@@ -80,14 +80,16 @@ class CategoryConcept(BaseConcept):
         self.label_lang_infos = label_lang_infos / label_lang_infos.norm(p=2, dim=-1, keepdim=True)
 
     @torch.inference_mode()
-    def forward(self, category: str, color: str = None, shape: str = None) -> torch.Tensor:
+    def forward(self, category: str, color: str = None, shape: str = None,
+                logit_scale: float = 100.0) -> torch.Tensor:
+        # logit_scale is LaSP's fixed 100 unless a caller passes another value
         query_name_tokens = tokenizer([f'a {category} in a scene.'], padding=True, return_tensors='pt')
         for name in query_name_tokens.data:
             query_name_tokens.data[name] = query_name_tokens.data[name].cpu()
         query_lang_infos = _clip_text(query_name_tokens)
         query_lang_infos = query_lang_infos / query_lang_infos.norm(p=2, dim=-1, keepdim=True) # (768, )
         text_cls = torch.matmul(query_lang_infos, self.label_lang_infos.t()).squeeze() # (1, 768) * (768, N) -> (N, )
-        text_cls = softmax(100 * text_cls, dim=0)
+        text_cls = softmax(logit_scale * text_cls, dim=0)
         return text_cls.to(DEVICE)
 
 

@@ -6,6 +6,8 @@ Only concepts requested by the supplied programs are built; colour keys use
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import torch
 
@@ -14,9 +16,33 @@ from grounding.representation.encoders.color import ColorConcept
 from grounding.representation.encoders.isolation import Isolated
 from grounding.representation.vocabulary import ROOM_CONCEPTS, Vocabulary
 
-__all__ = ["build_scene_features"]
+__all__ = ["build_scene_features", "CATEGORY_LOGIT_SCALE", "CATEGORY_NORM",
+           "category_scores"]
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+#: CLIP logit scale for head-to-label matching. LaSP uses 100; a smaller scale is
+#: a softer softmax, so labels close to the head word (cabinet vs kitchen
+#: cabinets) keep more evidence. GROUNDING_CATEGORY_LOGIT_SCALE overrides it.
+CATEGORY_LOGIT_SCALE = float(os.environ.get("GROUNDING_CATEGORY_LOGIT_SCALE", 50.0))
+
+#: How the category scores are normalised over the scene's objects:
+#: "peak" divides by the highest score, so the best-matching label scores 1 and
+#: the score reads as membership; "sum" keeps LaSP's softmax, which sums to 1.
+#: GROUNDING_CATEGORY_NORM overrides it.
+CATEGORY_NORM = os.environ.get("GROUNDING_CATEGORY_NORM", "peak")
+
+
+def category_scores(category_concept, name, *, logit_scale=None, norm=None):
+    """Category evidence for one head word over the scene's objects."""
+    logit_scale = CATEGORY_LOGIT_SCALE if logit_scale is None else logit_scale
+    norm = CATEGORY_NORM if norm is None else norm
+    scores = category_concept.forward(name, logit_scale=logit_scale)
+    if norm == "peak":
+        return scores / scores.max().clamp_min(torch.finfo(scores.dtype).tiny)
+    if norm == "sum":
+        return scores
+    raise ValueError(f"unknown category norm {norm!r}")
 
 
 def build_scene_features(scan_data, concept_names, *, vocabulary: Vocabulary,
@@ -46,7 +72,7 @@ def build_scene_features(scan_data, concept_names, *, vocabulary: Vocabulary,
             # reading historical programs instead of embedding their literal text.
             if "@" in concept_name:
                 continue
-            all_concepts[concept_name] = category_concept.forward(concept_name)
+            all_concepts[concept_name] = category_scores(category_concept, concept_name)
             continue
 
         encoder = vocabulary.encoder_for(concept_name)
