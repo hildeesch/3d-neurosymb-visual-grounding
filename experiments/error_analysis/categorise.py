@@ -9,6 +9,12 @@ Writes a JSON report and a CSV with one line per failure for manual reading.
   python -m experiments.error_analysis.categorise \\
       --parses data/parses/dev/nr3d_dev_student_mlxadam_seed2.jsonl
 
+--oracle-head also re-runs every program with its head category replaced by
+the target's own label (the target's conditions, colour and anchors unchanged).
+A failure that the oracle head fixes is caused by the head; the report gives the
+full parsed-vs-oracle table over all rows and per failure category. The oracle
+uses the annotated label, so it is a diagnostic, not a system.
+
 Use dev parses to decide what to fix. Test parses need --confirm-on-test and
 are only for describing the final system's errors.
 """
@@ -26,6 +32,7 @@ import torch
 from grounding.data.splits import VIEW_DEPENDENT_TOKENS
 from grounding.paths import REPO_ROOT
 from grounding.resolution import engine, tracing
+from grounding.representation.encoders.ordinal import membership
 from grounding.resolution.failure_analysis import (
     CATEGORIES, EVIDENCE_CATEGORIES, classify, colour_words, dropped_cues)
 from grounding.resolution.stage2 import (_EXEC_ERRORS, bind_multiplicity,
@@ -84,6 +91,17 @@ def rel_meta_for(factors, program, multiplicities):
     return out
 
 
+def oracle_correct(tree, program, label, concepts, valid, target):
+    """Whether the program grounds the target once its head is the target's label."""
+    if program.get("category") == label:
+        return None                     # same program: the caller copies the result
+    try:
+        score = tree.parse("", dict(program, category=label), concepts, valid)
+    except _EXEC_ERRORS:
+        return False
+    return int(torch.argmax(score)) == target
+
+
 def view_dependent(sentence):
     tokens = (sentence or "").lower().replace(",", " ").replace(".", " ").split()
     return any(t in VIEW_DEPENDENT_TOKENS for t in tokens)
@@ -110,6 +128,8 @@ def main() -> int:
                         help="entries per frequency list in the report")
     parser.add_argument("--confirm-on-test", action="store_true",
                         help="allow test parses, only to describe the final system")
+    parser.add_argument("--oracle-head", action="store_true",
+                        help="also run each program with the target's label as head")
     args = parser.parse_args()
     guard_split(args.parses, args.confirm_on_test)
 
@@ -135,6 +155,10 @@ def main() -> int:
             wanted |= set(tree.get_all_relations(program))
             wanted |= set(tree.get_all_categories(program))
             wanted |= {f"color:{c}" for c in get_all_colors(program)}
+        if args.oracle_head:
+            # The oracle head is the target's label; anchors keep their categories
+            wanted |= {labels[obj_ids.index(int(r["target_id"]))] for r in group
+                       if r.get("json_obj") and int(r["target_id"]) in obj_ids}
         concepts = (tree.get_all_features(scan_id, sorted(wanted), scenes, "gt")
                     if programs else {})
         valid = torch.arange(len(scene["pred_locs"])).to(tree.device)
@@ -166,9 +190,16 @@ def main() -> int:
                 continue
             pred = int(torch.argmax(score))
             rec["pred_id"], rec["pred_label"] = obj_ids[pred], labels[pred]
+            cat = next((f for f in top if f["kind"] == "cat"), None)
+            rec["head"] = program.get("category")
+            rec["target_membership"] = (None if cat is None else
+                                        round(float(membership(cat["vec"])[target]), 4))
             rec["rel_names"] = [f["name"] if f["kind"] == "rel" else "colour"
                                 for f in top if f["kind"] in ("rel", "color")]
             rec["correct"] = pred == target
+            if args.oracle_head:
+                oc = oracle_correct(tree, program, labels[target], concepts, valid, target)
+                rec["oracle_correct"] = rec["correct"] if oc is None else oc
             if rec["correct"]:
                 records.append(rec)
                 continue
@@ -268,6 +299,16 @@ def summarise(records, stats, args):
                    for c, _ in (drop_f + drop_s).most_common(args.top)},
     }
 
+    # Low target membership under the parsed head, over ALL rows
+    low = [r for r in records if r.get("target_membership") is not None
+           and r["target_membership"] < 0.5]
+    report["low_membership_rows"] = {
+        "n": len(low), "correct": sum(r["correct"] for r in low),
+        "failed": sum(not r["correct"] for r in low)}
+
+    if args.oracle_head:
+        report["oracle_head"] = oracle_summary(records, fails)
+
     # Easy/hard and view-dependent accuracy, for context
     def acc(sub):
         return {"n": len(sub), "accuracy": pct(sum(r["correct"] for r in sub), len(sub))}
@@ -280,11 +321,34 @@ def summarise(records, stats, args):
     return report
 
 
+def oracle_summary(records, fails):
+    """Parsed head vs the target's label as head, over all rows and per category."""
+    rows = [r for r in records if "oracle_correct" in r]
+    table = Counter((r["correct"], r["oracle_correct"]) for r in rows)
+    out = {
+        "n": len(rows),
+        "parsed_accuracy": pct(sum(r["correct"] for r in rows), len(rows)),
+        "oracle_accuracy": pct(sum(r["oracle_correct"] for r in rows), len(rows)),
+        "fixed_by_oracle": table[(False, True)],
+        "broken_by_oracle": table[(True, False)],
+        "correct_both": table[(True, True)],
+        "wrong_both": table[(False, False)],
+        "by_failure_category": {},
+    }
+    for cat in CATEGORIES:
+        sub = [r for r in fails if r["category"] == cat and "oracle_correct" in r]
+        if sub:
+            fixed = sum(r["oracle_correct"] for r in sub)
+            out["by_failure_category"][cat] = {"n": len(sub), "fixed_by_oracle": fixed,
+                                               "still_wrong": len(sub) - fixed}
+    return out
+
+
 def write_failures(path, records):
     cols = ["key", "scan_id", "target_id", "pred_id", "category", "target_label",
             "pred_label", "head", "n_same_class", "hard", "view_dependent", "sentence",
             "against", "decisive", "against_tags", "factors", "dropped_cues",
-            "colour_words", "program"]
+            "colour_words", "target_membership", "oracle_correct", "program"]
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
         w.writeheader()
@@ -313,6 +377,15 @@ def print_summary(report):
     for cat, v in report["categories"].items():
         print(f"  {cat:<20}{v['n']:>6}{v['pct_of_failures']:>9}{v['pct_of_rows']:>9}"
               f"{v['hard']:>7}{v['view_dependent']:>10}")
+    low = report["low_membership_rows"]
+    print(f"\n  rows with target membership < 0.5: {low['n']} "
+          f"({low['correct']} still correct, {low['failed']} failed)")
+    if "oracle_head" in report:
+        o = report["oracle_head"]
+        print(f"\n  oracle head: accuracy {o['parsed_accuracy']} -> {o['oracle_accuracy']}"
+              f"  (fixed {o['fixed_by_oracle']}, broken {o['broken_by_oracle']})")
+        for cat, v in o["by_failure_category"].items():
+            print(f"    {cat:<20}{v['n']:>6} fixed {v['fixed_by_oracle']:>5}")
     ev = report["evidence"]
     print(f"\n  evidence failures: {ev['n']}, with a decisive factor: "
           f"{ev['rows_with_decisive_factor']}, tags on wrong factors: {ev['against_factor_tags']}")

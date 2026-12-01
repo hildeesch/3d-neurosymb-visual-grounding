@@ -86,7 +86,7 @@ def test_cues():
     assert colour_words("The dark brown chair, by the door.") == ["brown", "dark"]
 
 
-def test_script_end_to_end(tmp_path, monkeypatch):
+def run_script(tmp_path, monkeypatch, *flags):
     from experiments.error_analysis import categorise as script
 
     n = 6
@@ -126,9 +126,13 @@ def test_script_end_to_end(tmp_path, monkeypatch):
     parses = tmp_path / "p.jsonl"
     parses.write_text("".join(json.dumps(r) + "\n" for r in rows))
     monkeypatch.setattr(sys, "argv", ["categorise", "--parses", str(parses),
-                                      "--out", str(tmp_path / "out")])
+                                      "--out", str(tmp_path / "out"), *flags])
     assert script.main() == 0
-    report = json.loads((tmp_path / "out" / "p" / "report.json").read_text())
+    return json.loads((tmp_path / "out" / "p" / "report.json").read_text())
+
+
+def test_script_end_to_end(tmp_path, monkeypatch):
+    report = run_script(tmp_path, monkeypatch)
     assert report["n_rows"] == 6
     cats = report["categories"]
     assert cats["no_program"]["n"] == 1 and cats["wrong_head"]["n"] == 1
@@ -139,3 +143,15 @@ def test_script_end_to_end(tmp_path, monkeypatch):
     assert report["predicates"]["near"]["rows"] == 3
     with open(tmp_path / "out" / "p" / "failures.csv", encoding="utf-8") as fh:
         assert len(list(csv.DictReader(fh))) == report["n_failures"]
+
+
+def test_oracle_head(tmp_path, monkeypatch):
+    report = run_script(tmp_path, monkeypatch, "--oracle-head")
+    oracle = report["oracle_head"]
+    # Row 2 asks for a table but the target is a chair; with "chair" as head the
+    # three chairs tie and the argmax picks the first, which is the target
+    assert oracle["by_failure_category"]["wrong_head"] == {
+        "n": 1, "fixed_by_oracle": 1, "still_wrong": 0}
+    assert oracle["fixed_by_oracle"] == 1 and oracle["broken_by_oracle"] == 0
+    assert oracle["n"] == 5                       # the row without a program is excluded
+    assert report["low_membership_rows"] == {"n": 1, "correct": 0, "failed": 1}
