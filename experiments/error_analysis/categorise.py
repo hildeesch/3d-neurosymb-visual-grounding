@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
 """Categorise the rows the full system still grounds wrongly.
 
-Runs the shipped resolver on one parse file, and gives every failure one
-primary category in pipeline order (parser -> category -> conditions ->
-combination); see grounding.resolution.failure_analysis for the definitions.
-Writes a JSON report and a CSV with one line per failure for manual reading.
+Runs the shipped resolver on one parse file and gives every failure
+
+* one CAUSE (``report["attribution"]``, the outcome-based analysis): the score
+  term whose counterfactual repair makes the target the prediction -- class,
+  colour, a condition, several together, or a tie -- with the origin of that
+  term's error and the pipeline component it belongs to, e.g. "class evidence
+  favours the wrong candidate: the head names another object in the sentence";
+* one pipeline-ordered CATEGORY (``report["categories"]``, the earlier
+  analysis), which labels what is wrong with the program whether or not it
+  decided the outcome.
+
+See grounding.resolution.failure_analysis for both rule sets. Writes a JSON
+report and a CSV with one line per failure for manual reading.
+``--norm-overrides`` scores under a per-relation mapping (e.g. the executor's
+dev selection, artifacts/results/executor/selection.json).
 
   python -m experiments.error_analysis.categorise \\
       --parses data/parses/dev/nr3d_dev_student_mlxadam_seed2.jsonl
@@ -35,8 +46,12 @@ from grounding.resolution import engine, tracing
 from grounding.representation.encoders.ordinal import membership
 from grounding.representation import build as category_build
 from grounding.representation.label_map import current_column, map_labels
+from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
 from grounding.resolution.failure_analysis import (
-    CATEGORIES, EVIDENCE_CATEGORIES, classify, colour_words, dropped_cues)
+    CATEGORIES, COMPONENTS, EVIDENCE_CATEGORIES, attribute, attribute_unscored,
+    cause_table, classify, colour_words, dropped_tree_cues)
+from grounding.resolution.ranking import predicted_index
+from grounding.resolution.resolver import program_ranked
 from grounding.resolution.stage2 import (_EXEC_ERRORS, bind_multiplicity,
                                          guard_split, load_tree, row_key)
 from grounding.representation.features import get_all_colors
@@ -81,7 +96,7 @@ def top_relations(program):
 
 
 def rel_meta_for(factors, program, multiplicities):
-    """Negation and anchor multiplicity per depth-0 rel factor."""
+    """Negation, anchor multiplicity, anchor classes and rank per depth-0 rel factor."""
     relations, i, out = top_relations(program), 0, []
     for f, mult in zip(factors, multiplicities):
         name = f["name"].split("|")[0]
@@ -89,7 +104,10 @@ def rel_meta_for(factors, program, multiplicities):
             i += 1
         rel = relations[i] if i < len(relations) else {}
         i += 1
-        out.append({"negated": rel.get("negative") is True, "multiplicity": mult})
+        out.append({"negated": rel.get("negative") is True, "multiplicity": mult,
+                    "anchors": [o.get("category") for o in rel.get("objects") or []
+                                if isinstance(o, dict)],
+                    "ranked": program_ranked(rel)})
     return out
 
 
@@ -101,7 +119,7 @@ def oracle_correct(tree, program, label, concepts, valid, target):
         score = tree.parse("", dict(program, category=label), concepts, valid)
     except _EXEC_ERRORS:
         return False
-    return int(torch.argmax(score)) == target
+    return predicted_index(score) == target
 
 
 def view_dependent(sentence):
@@ -132,10 +150,18 @@ def main() -> int:
                         help="allow test parses, only to describe the final system")
     parser.add_argument("--oracle-head", action="store_true",
                         help="also run each program with the target's label as head")
+    parser.add_argument("--norm-overrides", default=None,
+                        help="per-relation normalisation (inline JSON or a JSON "
+                             "file such as artifacts/results/executor/selection.json)")
     args = parser.parse_args()
     guard_split(args.parses, args.confirm_on_test)
 
     tree = load_tree(args.tree)
+    overrides = load_norm_overrides(args.norm_overrides)
+    if overrides:
+        config = DEFAULT_RESOLVER.updated(norm_overrides=overrides)
+        tree = engine.tree(config, args.tree)
+        print(f"norm overrides: {dict(overrides)}")
     rows = load_all_rows(args.parses)
     scenes = engine.Scenes()
     by_scan = defaultdict(list)
@@ -184,17 +210,20 @@ def main() -> int:
             program = row.get("json_obj")
             if not program:
                 rec.update(category="no_program", correct=False, factors=[], against=[],
-                           dropped_cues=[])
+                           dropped_cues=[],
+                           attribution=attribute_unscored(row.get("outcome")))
                 records.append(rec)
                 continue
             rec["program"] = program
-            rec["dropped_cues"] = dropped_cues(sentence, program)
+            rec["dropped_cues"] = dropped_tree_cues(sentence, program)
             score, top, mults = traced(tree, program, concepts, valid)
             if score is None:
-                rec.update(category="execution_error", correct=False, factors=[], against=[])
+                rec.update(category="execution_error", correct=False, factors=[], against=[],
+                           attribution=attribute_unscored("execution_error"))
                 records.append(rec)
                 continue
-            pred = int(torch.argmax(score))
+            # The evaluator's tie-break, so the failures are the reported ones
+            pred = predicted_index(score)
             rec["pred_id"], rec["pred_label"] = obj_ids[pred], labels[pred]
             rec["pred_raw_label"] = raw_labels[pred]
             cat = next((f for f in top if f["kind"] == "cat"), None)
@@ -211,8 +240,14 @@ def main() -> int:
                 records.append(rec)
                 continue
             rels = [f for f in top if f["kind"] == "rel"]
+            meta = rel_meta_for(rels, program, mults)
             rec.update(classify(target=target, pred=pred, labels=labels, score=score,
-                                top=top, rel_meta=rel_meta_for(rels, program, mults)))
+                                top=top, rel_meta=meta))
+            rec["attribution"] = attribute(
+                target=target, pred=pred, labels=labels, score=score, top=top,
+                rel_meta=meta, program=program, sentence=sentence,
+                scene_labels=sorted(set(labels)),
+                color_mode=DEFAULT_RESOLVER.color_mode)
             records.append(rec)
         scenes.drop(scan_id)
         if n % 50 == 0:
@@ -320,6 +355,8 @@ def summarise(records, stats, args):
     if args.oracle_head:
         report["oracle_head"] = oracle_summary(records, fails)
 
+    report["attribution"] = attribution_summary(records, fails, n)
+
     # Easy/hard and view-dependent accuracy, for context
     def acc(sub):
         return {"n": len(sub), "accuracy": pct(sum(r["correct"] for r in sub), len(sub))}
@@ -330,6 +367,39 @@ def summarise(records, stats, args):
         "view_dependent": acc([r for r in records if r["view_dependent"]]),
     }
     return report
+
+
+def attribution_summary(records, fails, n):
+    """One cause per failure: the outcome-based table and its cross-checks."""
+    atts = [r["attribution"] for r in fails]
+    by_component = Counter(a["component"] for a in atts)
+    by_evidence = Counter(a["evidence"] for a in atts)
+    out = {
+        "n_failures": len(fails),
+        "table": cause_table(atts, n),
+        "by_evidence": {k: {"n": v, "pct_of_failures": pct(v, len(fails)),
+                            "pct_of_rows": pct(v, n)}
+                        for k, v in by_evidence.most_common()},
+        "by_component": {c: {"n": by_component[c],
+                             "pct_of_failures": pct(by_component[c], len(fails)),
+                             "pct_of_rows": pct(by_component[c], n)}
+                         for c in COMPONENTS},
+        # More than one term would each have flipped the outcome on its own
+        "overdetermined": sum(len(a.get("decisive") or []) >= 2 for a in atts),
+        "rebuild_mismatches": sum(a.get("rebuilt_ok") is False for a in atts),
+        "top_terms": [[k, v] for k, v in Counter(
+            a.get("term") for a in atts if a["evidence"] == "condition").most_common(15)],
+    }
+    with_oracle = [r for r in fails if "oracle_correct" in r]
+    if with_oracle:
+        cls = [r for r in with_oracle if r["attribution"]["evidence"] == "class"]
+        rest = [r for r in with_oracle if r["attribution"]["evidence"] != "class"]
+        # The oracle head is an independent check of the class attribution
+        out["oracle_head_check"] = {
+            "class_cause": {"n": len(cls), "fixed_by_oracle": sum(r["oracle_correct"] for r in cls)},
+            "other_causes": {"n": len(rest),
+                             "fixed_by_oracle": sum(r["oracle_correct"] for r in rest)}}
+    return out
 
 
 def oracle_summary(records, fails):
@@ -356,7 +426,8 @@ def oracle_summary(records, fails):
 
 
 def write_failures(path, records):
-    cols = ["key", "scan_id", "target_id", "pred_id", "category", "target_label",
+    cols = ["key", "scan_id", "target_id", "pred_id", "cause", "evidence", "origin",
+            "component", "decisive_terms", "category", "target_label",
             "pred_label", "target_raw_label", "pred_raw_label", "head", "n_same_class", "hard", "view_dependent", "sentence",
             "against", "decisive", "against_tags", "factors", "dropped_cues",
             "colour_words", "target_membership", "oracle_correct", "program"]
@@ -367,8 +438,12 @@ def write_failures(path, records):
             if r["correct"]:
                 continue
             facs = r.get("factors", [])
+            att = r.get("attribution") or {}
             w.writerow({
                 **{c: r.get(c, "") for c in cols},
+                "cause": att.get("cause", ""), "evidence": att.get("evidence", ""),
+                "origin": att.get("origin", ""), "component": att.get("component", ""),
+                "decisive_terms": "; ".join(att.get("decisive") or []),
                 "against": "; ".join(r.get("against", [])),
                 "decisive": "; ".join(f["name"] for f in facs if f.get("decisive")),
                 "against_tags": "; ".join(sorted({t for f in facs if f["prefers"] == "winner"
@@ -384,6 +459,16 @@ def write_failures(path, records):
 def print_summary(report):
     print(f"\n{report['n_rows']} rows, accuracy {report['accuracy']}%, "
           f"{report['n_failures']} failures  (excluded: {report['excluded']})")
+    att = report["attribution"]
+    print("\n  cause of each failure (outcome-based)                         n  % fail  % rows")
+    for row in att["table"]:
+        print(f"  {row['cause'][:60]:<60}{row['n']:>5}{row['pct_of_failures']:>8}"
+              f"{row['pct_of_rows']:>8}")
+    print("  by component: " + ", ".join(f"{c} {v['n']} ({v['pct_of_failures']}%)"
+                                         for c, v in att["by_component"].items()))
+    if att["rebuild_mismatches"]:
+        print(f"  WARNING {att['rebuild_mismatches']} failures whose score terms do "
+              "not multiply back to the engine's score")
     print(f"\n  {'category':<20}{'n':>6}{'% fail':>9}{'% rows':>9}{'hard':>7}{'view-dep':>10}")
     for cat, v in report["categories"].items():
         print(f"  {cat:<20}{v['n']:>6}{v['pct_of_failures']:>9}{v['pct_of_rows']:>9}"

@@ -128,9 +128,12 @@ def run_script(tmp_path, monkeypatch, *flags):
                 "json_obj": program}
     near_table = {"category": "chair", "relations": [
         {"relation_name": "near", "objects": [{"category": "table", "relations": []}]}]}
+    # The script predicts with the evaluator's torch.topk tie-break, which puts
+    # index 1 first among three tied chairs: targets below are set so the
+    # tied rows fail (row 1) or are fixed by the oracle head (row 2)
     rows = [row(0, None, 10),
-            row(1, {"category": "chair", "relations": []}, 11, "the chair in the corner"),
-            row(2, {"category": "table", "relations": []}, 10),
+            row(1, {"category": "chair", "relations": []}, 12, "the chair in the corner"),
+            row(2, {"category": "table", "relations": []}, 11),
             row(3, near_table, 10), row(4, near_table, 11), row(5, near_table, 12)]
     parses = tmp_path / "p.jsonl"
     parses.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -146,8 +149,8 @@ def test_script_end_to_end(tmp_path, monkeypatch):
     cats = report["categories"]
     assert cats["no_program"]["n"] == 1 and cats["wrong_head"]["n"] == 1
     assert cats["underspecified"]["n"] == 1
-    # "in" is matched too: cue matching is lexical and counts generic prepositions
-    assert ["at_corner", 1] in report["underspecified"]["top_unencoded_cues"]
+    # Unencoded cues are counted by tree relation name
+    assert ["corner", 1] in report["underspecified"]["top_unencoded_cues"]
     assert sum(v["n"] for v in cats.values()) == report["n_failures"]
     assert report["predicates"]["near"]["rows"] == 3
     with open(tmp_path / "out" / "p" / "failures.csv", encoding="utf-8") as fh:
@@ -158,9 +161,138 @@ def test_oracle_head(tmp_path, monkeypatch):
     report = run_script(tmp_path, monkeypatch, "--oracle-head")
     oracle = report["oracle_head"]
     # Row 2 asks for a table but the target is a chair; with "chair" as head the
-    # three chairs tie and the argmax picks the first, which is the target
+    # three chairs tie and the top-k tie-break picks the target (index 1)
     assert oracle["by_failure_category"]["wrong_head"] == {
         "n": 1, "fixed_by_oracle": 1, "still_wrong": 0}
     assert oracle["fixed_by_oracle"] == 1 and oracle["broken_by_oracle"] == 0
     assert oracle["n"] == 5                       # the row without a program is excluded
     assert report["low_membership_rows"] == {"n": 1, "correct": 0, "failed": 1}
+
+
+# --- outcome-based attribution ----------------------------------------------
+
+from grounding.resolution.failure_analysis import (attribute, attribute_unscored,  # noqa: E402
+                                                   cause_table, ORIGINS)
+
+
+def argmax(v):
+    return int(torch.argmax(v))
+
+
+def attr(top, sentence, *, labels=LABELS, target=0, pred=None, meta=None,
+         program=None, colour_mode="product"):
+    appearance = torch.minimum(torch.ones(len(labels)), top[0]["vec"]) if top and \
+        top[0]["kind"] == "cat" else torch.ones(len(labels))
+    score = appearance.clone()
+    for f in top[1:]:
+        score = score * f["vec"]
+    pred = argmax(score) if pred is None else pred
+    rels = [f for f in top if f["kind"] == "rel"]
+    meta = meta or [{"negated": False, "multiplicity": 1, "anchors": [], "ranked": False}
+                    for _ in rels]
+    return attribute(target=target, pred=pred, labels=labels, score=score, top=top,
+                     rel_meta=meta, program=program or {"category": top[0]["name"]
+                                                        if top else "corner"},
+                     sentence=sentence, color_mode=colour_mode, predict=argmax)
+
+
+def colour(name, vec):
+    return {"kind": "color", "name": name, "vec": torch.tensor(vec), "depth": 0}
+
+
+def test_class_cause_and_its_origins():
+    table = cat([1e-9, 1e-9, 1e-9, 1.0, 1e-9], "table")
+    out = attr([table], "the chair next to the table")
+    assert (out["evidence"], out["origin"], out["component"]) == ("class", "wrong_head", "parser")
+    assert out["decisive"] == ["class"] and out["rebuilt_ok"]
+    assert out["cause"].startswith("class evidence favours the wrong candidate")
+
+    labels = ["kitchen cabinet", "cabinet", "door"]
+    out = attr([cat([0.01, 1.0, 1e-9], "cabinet")], "the cabinet by the door", labels=labels)
+    assert (out["evidence"], out["origin"]) == ("class", "head_label_mismatch")
+    out = attr([cat([0.6, 1.0, 1e-9], "cabinet")], "the cabinet by the door", labels=labels)
+    assert out["origin"] == "near_synonym_labels" and out["component"] == "representation"
+    out = attr([cat([1e-9, 1e-9, 1.0], "door")], "the nightstand by the door",
+               labels=["cabinet", "lamp", "door"])
+    assert out["origin"] == "synonym_not_label"
+
+
+def test_condition_cause_origins_and_largest_deficit():
+    left = rel("left", [0.2, 0.9, 0.5, 0.1, 0.1])
+    assert attr([cat(CHAIR), left], "the chair on the left")["origin"] == "observer_frame"
+    out = attr([cat(CHAIR), left], "facing the window, the chair on the left")
+    assert (out["evidence"], out["origin"], out["term"]) == ("condition",
+                                                            "observer_frame_stated", "left")
+    near = rel("near", [0.2, 0.9, 0.5, 0.1, 0.1])
+    assert attr([cat(CHAIR), near], "the chair on the left")["origin"] == "condition_not_stated"
+    m = [{"negated": False, "multiplicity": 3, "anchors": ["table"], "ranked": False}]
+    assert attr([cat(CHAIR), near], "the chair near the table", meta=m)["origin"] == \
+        "ambiguous_anchor"
+    m = [{"negated": False, "multiplicity": 1, "anchors": ["window"], "ranked": False}]
+    assert attr([cat(CHAIR), near], "the chair near the window", meta=m)["origin"] == \
+        "anchor_not_in_scene"
+    m = [{"negated": False, "multiplicity": 1, "anchors": ["table"], "ranked": True}]
+    assert attr([cat(CHAIR), near], "the chair closest to the table", meta=m)["origin"] == \
+        "superlative"
+    # Repair lifts only the target's own value, so a term is decisive only when
+    # it is the one term the target trails on; trailing on two is "combined"
+    small = rel("near", [0.5, 0.6, 0.1, 0.1, 0.1])
+    big = rel("left", [0.1, 0.9, 0.1, 0.1, 0.1])
+    out = attr([cat(CHAIR), small, big], "the chair near the table on the left")
+    assert out["evidence"] == "combined" and out["terms_below"] == ["near", "left"]
+    helps = rel("far", [0.9, 0.5, 0.1, 0.1, 0.1])
+    out = attr([cat(CHAIR), helps, big], "the chair far from the table on the left")
+    assert out["term"] == "left" and out["decisive"] == ["left"]
+
+
+def test_colour_cause_origins():
+    red = colour("red", [0.1, 0.9, 0.5, 0.1, 0.1])
+    assert attr([cat(CHAIR), red], "the chair by the door")["origin"] == "colour_not_stated"
+    assert attr([cat(CHAIR), red], "the red chair")["origin"] == "colour_encoder"
+    out = attr([cat(CHAIR), red], "the chair by the red table")
+    assert (out["evidence"], out["origin"]) == ("colour", "colour_misattached")
+
+
+def test_combined_tie_and_unscored():
+    a = rel("near", [0.5, 0.7, 0.1, 0.1, 0.1])
+    b = rel("left", [0.5, 0.7, 0.1, 0.1, 0.1])
+    c = rel("far", [0.3, 0.25, 0.1, 0.1, 0.1])
+    # target loses only through near and left together
+    out = attr([cat(CHAIR), a, b, c], "the chair near the table on the left far from x")
+    assert (out["evidence"], out["origin"]) == ("combined", "several_conditions")
+
+    out = attr([cat(CHAIR)], "the chair in the corner", pred=1)
+    assert (out["evidence"], out["origin"]) == ("tie", "dropped_cue")
+    assert "corner" in out["dropped_cues"]      # ("in" also reads as near: lexical)
+    assert attr([cat(CHAIR)], "the chair", pred=1)["origin"] == "no_cue"
+    tied = rel("near", [0.5, 0.5, 0.1, 0.1, 0.1])
+    assert attr([cat(CHAIR), tied], "the chair near x", pred=1)["origin"] == "equal_conditions"
+
+    assert attribute_unscored(None)["origin"] == "no_json"
+    assert attribute_unscored("arity")["origin"] == "invalid_tree"
+    assert attribute_unscored("execution_error")["evidence"] == "execution_error"
+    assert attr([], "the corner", pred=1)["evidence"] == "no_class_evidence"
+
+
+def test_cause_table_and_vocabulary():
+    atts = [attribute_unscored(None), attribute_unscored(None),
+            attr([cat(CHAIR), rel("left", [0.2, 0.9, 0.5, 0.1, 0.1])], "on the left")]
+    table = cause_table(atts, 10)
+    assert table[0]["n"] == 2 and table[0]["pct_of_rows"] == 20.0
+    assert sum(r["n"] for r in table) == 3
+    for origin, (component, phrase) in ORIGINS.items():
+        assert component in ("parser", "representation", "executor") and phrase
+
+
+def test_script_reports_one_cause_per_failure(tmp_path, monkeypatch):
+    report = run_script(tmp_path, monkeypatch)
+    att = report["attribution"]
+    assert att["n_failures"] == report["n_failures"]
+    assert sum(r["n"] for r in att["table"]) == report["n_failures"]
+    assert sum(v["n"] for v in att["by_component"].values()) == report["n_failures"]
+    assert att["rebuild_mismatches"] == 0
+    causes = {(r["evidence"], r["origin"]) for r in att["table"]}
+    assert ("no_program", "no_json") in causes
+    assert ("class", "wrong_head") in causes or ("class", "synonym_not_label") in causes
+    with open(tmp_path / "out" / "p" / "failures.csv", encoding="utf-8") as fh:
+        assert all(row["cause"] for row in csv.DictReader(fh))

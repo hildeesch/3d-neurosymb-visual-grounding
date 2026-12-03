@@ -19,9 +19,21 @@ from grounding.resolution.tracing import bind2 as _bind2
 from grounding.resolution.tracing import factor as _factor
 from grounding.resolution.tracing import nested as _nested
 
-__all__ = ["parse", "DEVICE"]
+__all__ = ["parse", "DEVICE", "program_ranked"]
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def program_ranked(relation, config=DEFAULT_RESOLVER) -> bool:
+    """Whether a relation counts as ranked for ``config.norm_overrides``.
+
+    Any integer rank in the program, rank 1 included ("closest" = near rank 1):
+    a superlative is a ranked relation even though rank 1 is a no-op in the
+    ordinal step. Ranks are ignored when the config ignores them.
+    """
+    rank = relation.get("rank")
+    return bool(config.use_rank and isinstance(rank, int)
+                and not isinstance(rank, bool) and rank >= 1)
 
 
 def parse(scan_id, json_obj, all_concepts, valid_ids, *,
@@ -118,7 +130,12 @@ def parse(scan_id, json_obj, all_concepts, valid_ids, *,
 
         # Keep the raw scores so diagnostics can show what normalisation changed.
         raw = concept
-        concept = normalize_concept(concept, config)
+        # A relation with a rank in the program is keyed "name|ranked" in
+        # config.norm_overrides (static: the program's rank, not whether the
+        # ordinal step applied); without overrides this is config.norm_mode.
+        concept = normalize_concept(
+            concept, config,
+            config.norm_for(name, ranked=program_ranked(relation, config)))
         if relation.get("negative") == True:
             concept = concept.max() - concept
         label = name + ("|ranked" if ranked else "")

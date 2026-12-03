@@ -145,7 +145,7 @@ def parse(scan_id, json_obj, all_concepts, valid_ids):
     return final_concept
 
 
-def thesis_parse(norm_mode):
+def thesis_parse(norm_mode, norm_overrides=()):
     """The thesis resolver over LaSP's own vocabulary and feature tensors.
 
     Opt-in (``--executor thesis``) for the representation ablation: the scene
@@ -160,7 +160,8 @@ def thesis_parse(norm_mode):
     from grounding.resolution.config import DEFAULT_RESOLVER
     from grounding.resolution.resolver import parse as resolver_parse
 
-    config = DEFAULT_RESOLVER.updated(norm_mode=norm_mode, use_rank=False)
+    config = DEFAULT_RESOLVER.updated(norm_mode=norm_mode, use_rank=False,
+                                      norm_overrides=norm_overrides)
 
     def scorer(scan_id, json_obj, all_concepts, valid_ids):
         return resolver_parse(scan_id, json_obj, all_concepts, valid_ids,
@@ -274,7 +275,9 @@ def eval_nr3d(args):
                           load_points=False)
     scorer = parse
     if getattr(args, "executor", "lasp") == "thesis":
-        scorer, config = thesis_parse(args.norm_mode)
+        from grounding.resolution.config import load_norm_overrides
+        scorer, config = thesis_parse(
+            args.norm_mode, load_norm_overrides(getattr(args, "norm_overrides", None)))
         print(f"executor: thesis resolver on LaSP features ({config})")
     all_features = torch.load(args.features_path, map_location=DEVICE, weights_only=False)
     
@@ -411,6 +414,10 @@ if __name__ == "__main__":
                         default="zscore_sigmoid",
                         help="with --executor thesis only: the resolver's "
                              "per-relation normalisation")
+    parser.add_argument("--norm_overrides", default=None,
+                        help="with --executor thesis only: per-relation "
+                             "normalisation, inline JSON or a JSON file; see "
+                             "grounding.resolution.config.load_norm_overrides")
     
     args = parser.parse_args()
     eval_nr3d(args)

@@ -17,7 +17,7 @@ from grounding.resolution import evaluate as _evaluate
 from grounding.resolution.resolver import parse as _resolver_parse
 from grounding.paths import CORPORA, RAW
 from grounding.resolution.config import (
-    COLOR_MODES, DEFAULT_RESOLVER, FROZEN_RESOLVER, NORM_MODES,
+    COLOR_MODES, DEFAULT_RESOLVER, FROZEN_RESOLVER, NORM_MODES, load_norm_overrides,
 )
 
 
@@ -40,7 +40,10 @@ def eval_nr3d(args):
     config = DEFAULT_RESOLVER.updated(
         norm_mode=args.norm_mode, color_mode=args.color_mode, use_rank=args.use_rank,
         ordinal_tau=(DEFAULT_RESOLVER.ordinal_tau if args.ordinal_tau is None
-                     else args.ordinal_tau))
+                     else args.ordinal_tau),
+        norm_overrides=load_norm_overrides(getattr(args, "norm_overrides", None)))
+    if config.norm_overrides:
+        print(f"norm overrides: {dict(config.norm_overrides)}")
     global _SPLIT
     _SPLIT = getattr(args, "split", "test")
     dataset = Nr3DDataset(split=_SPLIT, label_type=args.label_type)
@@ -197,6 +200,12 @@ def main():
                         help="honour a relation's rank ('the second from the left')")
     parser.add_argument("--no_use_rank", dest="use_rank", action="store_false",
                         help="drop rank, reproducing the released behaviour")
+    parser.add_argument("--norm_overrides", default=None,
+                        help="per-relation normalisation: inline JSON "
+                             "{\"near\": \"zscore\", ...} or a JSON file (e.g. "
+                             "artifacts/results/executor/selection.json). Keys "
+                             "are relation names, or name|ranked; relations not "
+                             "named use --norm_mode")
     parser.add_argument("--ordinal_tau", type=float, default=None,
                         help="decay length of the ordinal raw score, in rank "
                              "positions (default 1.0). Resolution-time, so a "

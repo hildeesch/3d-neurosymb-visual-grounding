@@ -211,7 +211,15 @@ def score_cell(cell: D.Cell, parses: Path, split: str, totals: str,
     }
 
 
+def check_selected(args) -> None:
+    """The ``selected`` executor level reads the dev-selected mapping file."""
+    if "selected" in args.executors and not (REPO_ROOT / D.SELECTED_MAPPING).exists():
+        sys.exit(f"--executors selected needs {D.SELECTED_MAPPING}; write it on dev "
+                 "first:\n  python -m experiments.executor.mapping_search search")
+
+
 def cmd_run(args) -> int:
+    check_selected(args)
     paths = parses_paths(args)
     split, keys = check_inputs(paths, args.split, _constrained(args))
     totals = args.totals or ("official" if split == "test" else "parses")
@@ -541,8 +549,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--representations", nargs="+",
                        default=list(D.REPRESENTATION_LEVELS),
                        choices=list(D.REPRESENTATION_LEVELS))
-        p.add_argument("--executors", nargs="+", default=list(D.EXECUTOR_LEVELS),
-                       choices=list(D.EXECUTOR_LEVELS))
+        p.add_argument("--executors", nargs="+", default=list(D.DEFAULT_EXECUTORS),
+                       choices=list(D.EXECUTOR_LEVELS),
+                       help="default: thesis lasp. selected = the per-relation "
+                            "mapping experiments/executor/mapping_search.py "
+                            f"chose on dev ({D.SELECTED_MAPPING})")
         p.add_argument("--parses", action="append", metavar="NAME=PATH",
                        help="override a parser arm's parses file; repeatable")
         p.add_argument("--split", choices=["auto", *DATASET_SPLITS], default="auto")

@@ -10,7 +10,8 @@ import sys
 __all__ = ["BASELINE_RESOLVER", "COLOR_MODES", "COMBINE_MODES", "CONTROL_FLAGS",
            "FROZEN_RESOLVER", "NORM_MODES", "add_resolver_flags",
            "ResolverConfig", "DEFAULT_RESOLVER", "resolver_metadata",
-           "resolver_from_args", "resolver_suffix", "shared_resolver"]
+           "resolver_from_args", "resolver_suffix", "shared_resolver",
+           "load_norm_overrides", "overrides_tuple", "RANKED_SUFFIX"]
 
 
 BASELINE_RESOLVER = {"norm_mode": "softmax", "combine": "sum",
@@ -31,17 +32,35 @@ COLOR_MODES = ("min", "product")
 CONTROL_FLAGS = {**BASELINE_RESOLVER, "color_mode": FROZEN_RESOLVER["color_mode"]}
 
 
+#: Override key of a relation that carries a rank in the program ("near|ranked"),
+#: so a superlative can be mapped apart from its plain relation.
+RANKED_SUFFIX = "|ranked"
+
+
 @dataclass(frozen=True)
 class ResolverConfig:
-    """Numerical settings for one resolver run, including recursive anchors."""
+    """Numerical settings for one resolver run, including recursive anchors.
+
+    ``norm_overrides`` maps single relations to their own normalisation, as
+    sorted ``(key, norm_mode)`` pairs (hashable, so a config stays a cache key).
+    A key is a relation name ("near") or a relation name plus ``|ranked`` for
+    that relation when the program gives it a rank. Every other relation uses
+    ``norm_mode``. Empty (the default) is the shipped resolver exactly.
+    """
 
     norm_mode: str = FROZEN_RESOLVER["norm_mode"]
     combine: str = FROZEN_RESOLVER["combine"]
     color_mode: str = FROZEN_RESOLVER["color_mode"]
     use_rank: bool = FROZEN_RESOLVER["use_rank"]
     ordinal_tau: float = FROZEN_RESOLVER["ordinal_tau"]
+    norm_overrides: tuple = ()
 
     def __post_init__(self):
+        object.__setattr__(self, "norm_overrides",
+                           overrides_tuple(self.norm_overrides))
+        for key, mode in self.norm_overrides:
+            if mode not in NORM_MODES:
+                raise ValueError(f"norm override {key!r}: {mode!r}")
         if self.norm_mode not in NORM_MODES:
             raise ValueError(self.norm_mode)
         if self.combine not in COMBINE_MODES:
@@ -54,6 +73,43 @@ class ResolverConfig:
     def updated(self, **changes):
         return replace(self, **changes)
 
+    def norm_for(self, name: str, ranked: bool = False) -> str:
+        """The normalisation of one relation: its override, else ``norm_mode``."""
+        if self.norm_overrides:
+            table = dict(self.norm_overrides)
+            if ranked and name + RANKED_SUFFIX in table:
+                return table[name + RANKED_SUFFIX]
+            if name in table:
+                return table[name]
+        return self.norm_mode
+
+
+def overrides_tuple(overrides) -> tuple:
+    """``{key: mode}`` or pairs -> sorted tuple of pairs (the stored form)."""
+    if not overrides:
+        return ()
+    items = overrides.items() if isinstance(overrides, dict) else overrides
+    return tuple(sorted((str(k), str(v)) for k, v in items))
+
+
+def load_norm_overrides(value: str | None) -> tuple:
+    """Overrides from a ``--norm_overrides`` value: inline JSON or a JSON file.
+
+    A file may be the mapping itself or a selection record with the mapping
+    under ``"norm_overrides"`` (what experiments/executor/mapping_search.py
+    writes).
+    """
+    if not value:
+        return ()
+    text = value.strip()
+    if not text.startswith("{"):
+        from pathlib import Path
+        text = Path(value).read_text()
+    data = json.loads(text)
+    if isinstance(data, dict) and "norm_overrides" in data:
+        data = data["norm_overrides"]
+    return overrides_tuple(data)
+
 
 DEFAULT_RESOLVER = ResolverConfig()
 
@@ -61,6 +117,7 @@ DEFAULT_RESOLVER = ResolverConfig()
 def resolver_metadata(config=DEFAULT_RESOLVER, **metadata) -> dict:
     """Serialize the settings used for a run, preserving the result schema."""
     values = {**metadata, **asdict(config)}
+    values["norm_overrides"] = dict(config.norm_overrides)
     values["baseline_resolver_arithmetic"] = all(
         values[key] == value for key, value in BASELINE_RESOLVER.items())
     return values

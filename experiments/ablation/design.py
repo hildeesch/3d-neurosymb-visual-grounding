@@ -49,6 +49,7 @@ from itertools import product
 from pathlib import Path
 
 from grounding.resolution.config import BASELINE_RESOLVER, FROZEN_RESOLVER
+from grounding.paths import REPO_ROOT
 from grounding.resolution.harness import feature_relpath
 
 from experiments.parser_adaptation import teacher_student_grid as grid
@@ -57,7 +58,7 @@ from grounding.parsing.models import STUDENTS, TEACHERS as TEACHER_MODELS
 __all__ = ["ParserArm", "PARSER_ARMS", "PARSERS", "TEACHER_PARSERS",
            "STUDENT_PARSERS", "DEFAULT_PARSERS", "GRID_TEACHERS", "GRID_STUDENTS",
            "ZERO_SHOT", "REPRESENTATION_LEVELS", "EXECUTOR_LEVELS", "FULL",
-           "FACTORS", "PARSER_ATTRIBUTES", "Cell", "cells", "cell_command",
+           "FACTORS", "PARSER_ATTRIBUTES", "DEFAULT_EXECUTORS", "SELECTED_MAPPING", "Cell", "cells", "cell_command",
            "default_parses", "parses_for", "teacher_parse_command",
            "student_parse_hint",
            "grid_arms", "teacher_arm", "model_label"]
@@ -131,9 +132,17 @@ def teacher_arm(teacher: str) -> str | None:
 #: representation level -> the execution tree whose encoders build features.
 REPRESENTATION_LEVELS = {"extended": "extended", "lasp": "baseline"}
 
-#: executor level -> per-relation normalisation.
+#: executor level -> per-relation normalisation. ``selected`` is the
+#: per-relation sigmoid/softmax mapping chosen on dev by
+#: experiments/executor/mapping_search.py (opt-in: pass --executors ... selected);
+#: relations it does not name keep the thesis mapping.
 EXECUTOR_LEVELS = {"thesis": FROZEN_RESOLVER["norm_mode"],
-                   "lasp": BASELINE_RESOLVER["norm_mode"]}
+                   "lasp": BASELINE_RESOLVER["norm_mode"],
+                   "selected": FROZEN_RESOLVER["norm_mode"]}
+#: What run scores without --executors; ``selected`` needs its selection file.
+DEFAULT_EXECUTORS = ("thesis", "lasp")
+#: Where mapping_search.py records the dev-selected mapping.
+SELECTED_MAPPING = "artifacts/results/executor/selection.json"
 
 #: The full system's level of every factor, in factor order.
 FULL = ("student", "extended", "thesis")
@@ -191,16 +200,19 @@ def cell_command(cell: Cell, parses: Path, split: str, totals: str,
         "--dump", str(Path(dump).resolve()),
     ]
     norm_mode = EXECUTOR_LEVELS[cell.executor]
+    overrides = ([] if cell.executor != "selected" else
+                 ["--norm_overrides", str((REPO_ROOT / SELECTED_MAPPING).resolve())])
     if cell.tree == "extended":
         # Passed, not inherited, so the record says what ran. Colour and rank
         # are representation features and stay on at both executor levels.
         args += ["--norm_mode", norm_mode,
-                 "--color_mode", FROZEN_RESOLVER["color_mode"], "--use_rank"]
+                 "--color_mode", FROZEN_RESOLVER["color_mode"], "--use_rank",
+                 *overrides]
     else:
         # The aligned top-k tie-break the extended tree always uses.
         args += ["--tie_break", "legacy"]
-        if cell.executor == "thesis":
-            args += ["--executor", "thesis", "--norm_mode", norm_mode]
+        if cell.executor in ("thesis", "selected"):
+            args += ["--executor", "thesis", "--norm_mode", norm_mode, *overrides]
         else:
             args += ["--executor", "lasp"]
     return cell.tree, args

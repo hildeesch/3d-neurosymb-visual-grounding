@@ -267,6 +267,11 @@ def free_memory() -> None:
 @dataclass
 class BatchResponse:
     texts: list[str] = field(default_factory=list)
+    #: Prompt tokens per completion (the encoded prompt, special tokens included)
+    prompt_tokens: list[int] = field(default_factory=list)
+    #: Generated tokens per completion, the end-of-turn token included when the
+    #: model emitted it (what a metered API counts as output)
+    completion_tokens: list[int] = field(default_factory=list)
 
 
 def _input_device(model):
@@ -386,7 +391,7 @@ def batch_generate(model, tokenizer, prompts: Sequence, max_tokens: int,
         out = model.generate(input_ids=input_ids, attention_mask=attention,
                              **gen_kwargs)
 
-    texts = []
+    texts, generated = [], []
     for row in out[:, width:].tolist():
         cut = len(row)
         for j, tok in enumerate(row):
@@ -394,6 +399,8 @@ def batch_generate(model, tokenizer, prompts: Sequence, max_tokens: int,
                 cut = j
                 break
         texts.append(tokenizer.decode(row[:cut], skip_special_tokens=False))
+        # Padding after an early stop is not generation; the stop token is
+        generated.append(cut + 1 if cut < len(row) else cut)
     if verbose:
         print(f"generated {len(texts)} completions")
-    return BatchResponse(texts)
+    return BatchResponse(texts, [len(x) for x in ids], generated)

@@ -129,7 +129,10 @@ class LlamaCppServer:
                 time.sleep(5 * (attempt + 1))
         return Completion(text=out.get("content", ""),
                           tokens=int(out.get("tokens_predicted", 0) or 0),
-                          stop_type=out.get("stop_type"))
+                          stop_type=out.get("stop_type"),
+                          extra={"tokens_evaluated": out.get("tokens_evaluated"),
+                                 "tokens_cached": out.get("tokens_cached"),
+                                 "timings": out.get("timings")})
 
     def complete_many(self, jobs: list[tuple[str, int | None]], *, max_tokens: int,
                       temperature: float, grammar: str | None = None) -> list[Completion]:

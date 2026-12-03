@@ -336,6 +336,77 @@ Checkpoint selection credits every top tie; headline evaluation selects one
 candidate with `torch.topk`. Preserve the scoring settings and row-level results
 when comparing experiments.
 
+## Paper results (Experiments and Results section)
+
+Every number of the paper's Results section is produced by one command each
+and collected by `experiments/paper/results.py`, which also lists the command
+for every input it cannot find yet. Run in this order (`[train]`: the
+training environment, the one `score_checkpoint.py` runs in; `[eval]`: the
+evaluation environment; both need the scene data):
+
+```bash
+# 1 [train] teacher x student grid, zero-shot teacher parses, student test parses
+#   (see "Teacher x student grid" above; llama-server per teacher)
+
+# 2 [train] tokens per query, recounted from the parses files (tokenizers only)
+python -m experiments.efficiency.count_tokens --arms student student_coder \
+    student_from_qwen_coder student_coder_from_qwen_coder teacher_qwen teacher_qwen_coder
+
+# 3 [train] grounding time per query on 200 seeded test expressions, batch 1:
+#   parse + this query's features + execution, scenes preloaded, models warm
+python -m experiments.efficiency.grounding_time --arm student        # and the 3 other students
+#   llama-server serving Qwen3-30B-A3B, then Qwen3-Coder-30B-A3B:
+python -m experiments.efficiency.grounding_time --arm teacher_qwen \
+    --note "llama-server -ngl 99 --n-cpu-moe 16 -c 16384 -np 8"
+python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note "..."
+
+# 4 [eval] executor: every sigmoid/softmax mapping on dev, three confirmed on test
+python -m experiments.parser_adaptation.checkpoint_parses --arm student
+python -m experiments.executor.mapping_search search
+python -m experiments.executor.mapping_search confirm --confirm-on-test
+
+# 5 [eval] parser x representation x executor ablation and interactions
+python -m experiments.ablation run      # add --executors thesis lasp selected to
+                                        # also score the dev-selected mapping
+
+# 6 [eval] scene encoders, one intervention left out at a time
+python -m experiments.representation.encoder_ablation --confirm-on-test
+
+# 7 [eval] one cause per failure of the full system
+python -m experiments.error_analysis.categorise --confirm-on-test --oracle-head \
+    --parses data/parses/test/nr3d_test_student_tree_v1_ext.jsonl
+
+# 8 the tables: artifacts/results/paper/{results.md,tables.tex,inputs.json}
+python -m experiments.paper.results                 # --executor selected if adopted
+```
+
+The GPT-4o row is LaSP's published one (Mi et al., EMNLP 2025: Table 1 with
+ground-truth labels and without the VLM step, which is our setting -- one LLM
+call per expression -- and Table 2 for time and tokens). It runs LaSP's own
+prompt, representation and executor, so the parser table also gives every arm
+under LaSP's representation and executor for a like-for-like comparison.
+`--own-gpt4o` uses our own `teacher_gpt4o` arm instead
+(`parse_split.py --teacher gpt4o --no-grammar`, then the ablation with
+`--parsers ... teacher_gpt4o`).
+
+The executor search (`experiments/executor/mapping_search.py`) gives each
+relation of the tree vocabulary its own choice of sigmoid or softmax after the
+z-score, and scores all 2^K mappings exactly on dev (a row's prediction depends
+only on the maps of its own relations, so each row runs once per assignment of
+those). It selects the best mapping (ties: fewest softmax relations) and
+reports a scene-grouped 5-fold cross-validated accuracy of that selection,
+which is the dev number to quote. `ResolverConfig.norm_overrides` carries a
+per-relation mapping; `--norm_overrides` passes one to both evaluators.
+
+The failure analysis gives every failure ONE cause by counterfactual repair of
+the score terms (class, colour, each top-level condition): a term is decisive
+when giving the target that term's best value in the scene alone makes it the
+prediction. Each cause names the decisive evidence and, by fixed rules on the
+program, sentence and scene, why that evidence pointed the wrong way and which
+component that belongs to, e.g. "class evidence favours the wrong candidate:
+the head names another object in the sentence" (parser). See
+`grounding.resolution.failure_analysis.attribute`.
+
 ## Results
 
 The v4 parser's maintained run (on `main`) is
