@@ -398,13 +398,12 @@ reports a scene-grouped 5-fold cross-validated accuracy of that selection,
 which is the dev number to quote. `ResolverConfig.norm_overrides` carries a
 per-relation mapping; `--norm_overrides` passes one to both evaluators.
 
-The failure analysis gives every failure ONE cause by counterfactual repair of
-the score terms (class, colour, each top-level condition): a term is decisive
-when giving the target that term's best value in the scene alone makes it the
-prediction. Each cause names the decisive evidence and, by fixed rules on the
-program, sentence and scene, why that evidence pointed the wrong way and which
-component that belongs to, e.g. "class evidence favours the wrong candidate:
-the head names another object in the sentence" (parser). See
+The failure analysis gives every failure ONE cause from a plain comparison of
+the score terms (class, colour, each top-level condition) between the target
+and the object the system chose: a term favours the chosen object when it
+scores it above the target. The causes -- no executable program, execution
+error, tie, class only, conditions only, class and conditions -- are mutually
+exclusive, so no rule order is involved. See
 `grounding.resolution.failure_analysis.attribute`.
 
 ## Results

@@ -55,12 +55,9 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
            "selected": {"softmax": ["far"]}})
     write(res / "error_analysis" / "nr3d_test_student_tree_v1_ext" / "report.json",
           {"n_rows": 100, "accuracy": 64.0, "n_failures": 36,
-           "attribution": {"table": [{"cause": "class evidence favours the wrong "
-                                               "candidate: x", "component": "parser",
-                                      "n": 36, "pct_of_failures": 100.0,
-                                      "pct_of_rows": 36.0}],
-                           "by_component": {"parser": {"n": 36, "pct_of_failures": 100.0}},
-                           "by_evidence": {}}})
+           "attribution": {"table": [{"cause": "class", "label": "Class evidence "
+                                      "favours the chosen object", "n": 36,
+                                      "pct_of_failures": 100.0, "pct_of_rows": 36.0}]}})
     assert P.main(["--out", str(tmp_path / "paper")]) == 0
     payload = json.loads((tmp_path / "paper" / "inputs.json").read_text())
     rows = {r["arm"]: r for r in payload["tables"]["parser"]}
@@ -75,3 +72,4 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
     tex = (tmp_path / "paper" / "tables.tex").read_text()
     assert r"\label{table:parser}" in tex and "65.7" in tex
     assert "ablation" not in payload["missing"]
+    assert "Class evidence favours the chosen object & 36" in tex

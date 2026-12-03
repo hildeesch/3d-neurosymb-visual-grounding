@@ -269,10 +269,10 @@ def failure_rows(data) -> tuple[list[dict], dict]:
     if not rep or "attribution" not in rep:
         return [], {}
     att = rep["attribution"]
-    return att["table"], {"by_component": att["by_component"],
-                          "by_evidence": att["by_evidence"],
-                          "n_rows": rep["n_rows"], "accuracy": rep["accuracy"],
+    return att["table"], {"n_rows": rep["n_rows"], "accuracy": rep["accuracy"],
                           "n_failures": rep["n_failures"],
+                          "terms_favouring_chosen": att.get("terms_favouring_chosen"),
+                          "rebuild_mismatches": att.get("rebuild_mismatches"),
                           "oracle_head_check": att.get("oracle_head_check")}
 
 
@@ -333,11 +333,10 @@ def render_md(t, inp, args) -> str:
     f = t.get("failure_summary") or {}
     if f:
         L += [f"{f['n_failures']} failures of {f['n_rows']} rows "
-              f"(accuracy {f['accuracy']}%). By component: "
-              + ", ".join(f"{c} {v['n']} ({v['pct_of_failures']}%)"
-                          for c, v in f["by_component"].items()), ""]
-    L += md_table(["Cause", "Component", "n", "% failures", "% rows"],
-                  [[r["cause"], r["component"], str(r["n"]), fmt(r["pct_of_failures"]),
+              f"(accuracy {f['accuracy']}%). A term favours the chosen object when "
+              "it scores it above the target.", ""]
+    L += md_table(["Cause", "n", "% failures", "% rows"],
+                  [[r["label"], str(r["n"]), fmt(r["pct_of_failures"]),
                     fmt(r["pct_of_rows"])] for r in t["failures"]])
     if inp.missing:
         L += ["", "## Missing inputs", ""]
@@ -388,15 +387,21 @@ def render_tex(t, args) -> str:
         L.append(" & ".join([tex_escape(r["label"]), fmt(r["accuracy"]),
                              fmt(r["delta"], signed=True), p_fmt(r["p"])]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+    f = t.get("failure_summary") or {}
+    n_fail = f.get("n_failures")
     L += [r"\begin{table}[t]", r"\centering",
-          r"\caption{Cause of each grounding failure of the full system (Nr3D test).}",
-          r"\label{table:failures}", r"\resizebox{\columnwidth}{!}{%",
-          r"\begin{tabular}{llrr}", r"\toprule",
-          r"Cause & Component & $n$ & \% failures \\", r"\midrule"]
+          r"\caption{Cause of each grounding failure of the full system on Nr3D test"
+          + (f" ($n = {n_fail:,}$)".replace(",", "{,}") if n_fail else "")
+          + r". A term favours the chosen object when it scores that object above "
+          r"the target. Conditions are relations and colour.}",
+          r"\label{table:failures}", r"\small", r"\begin{tabular}{@{}lrr@{}}",
+          r"\toprule", r"Cause & $n$ & \% \\", r"\midrule"]
     for r in t["failures"]:
-        L.append(" & ".join([tex_escape(r["cause"]), r["component"], str(r["n"]),
+        if r["cause"] == "unexplained" and r["n"] == 0:
+            continue
+        L.append(" & ".join([tex_escape(r["label"]), str(r["n"]),
                              fmt(r["pct_of_failures"], 1)]) + r" \\")
-    L += [r"\bottomrule", r"\end{tabular}}", r"\end{table}", ""]
+    L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
     return "\n".join(L)
 
 

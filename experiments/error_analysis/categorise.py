@@ -3,11 +3,10 @@
 
 Runs the shipped resolver on one parse file and gives every failure
 
-* one CAUSE (``report["attribution"]``, the outcome-based analysis): the score
-  term whose counterfactual repair makes the target the prediction -- class,
-  colour, a condition, several together, or a tie -- with the origin of that
-  term's error and the pipeline component it belongs to, e.g. "class evidence
-  favours the wrong candidate: the head names another object in the sentence";
+* one CAUSE (``report["attribution"]``, the outcome-based analysis): which
+  kinds of evidence score the chosen object above the target -- class
+  evidence, conditions (relations, colour), both, or neither (a tie) -- plus
+  no program / execution error; mutually exclusive, no rule order;
 * one pipeline-ordered CATEGORY (``report["categories"]``, the earlier
   analysis), which labels what is wrong with the program whether or not it
   decided the outcome.
@@ -48,7 +47,7 @@ from grounding.representation import build as category_build
 from grounding.representation.label_map import current_column, map_labels
 from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
 from grounding.resolution.failure_analysis import (
-    CATEGORIES, COMPONENTS, EVIDENCE_CATEGORIES, attribute, attribute_unscored,
+    CATEGORIES, EVIDENCE_CATEGORIES, attribute, attribute_unscored,
     cause_table, classify, colour_words, dropped_tree_cues)
 from grounding.resolution.ranking import predicted_index
 from grounding.resolution.resolver import program_ranked
@@ -245,8 +244,6 @@ def main() -> int:
                                 top=top, rel_meta=meta))
             rec["attribution"] = attribute(
                 target=target, pred=pred, labels=labels, score=score, top=top,
-                rel_meta=meta, program=program, sentence=sentence,
-                scene_labels=sorted(set(labels)),
                 color_mode=DEFAULT_RESOLVER.color_mode)
             records.append(rec)
         scenes.drop(scan_id)
@@ -370,35 +367,39 @@ def summarise(records, stats, args):
 
 
 def attribution_summary(records, fails, n):
-    """One cause per failure: the outcome-based table and its cross-checks."""
+    """One cause per failure, plus descriptive breakdowns of the evidence."""
     atts = [r["attribution"] for r in fails]
-    by_component = Counter(a["component"] for a in atts)
-    by_evidence = Counter(a["evidence"] for a in atts)
+    scored = [a for a in atts if "terms" in a]
+    relation_counts = Counter(t["name"].split("|")[0] for a in scored
+                              for t in a["terms"]
+                              if t["kind"] == "relation" and t["favours"] == "chosen")
     out = {
         "n_failures": len(fails),
+        "definition": "a term favours the chosen object when its value for that "
+                      "object exceeds the target's (relative tolerance 1e-6)",
         "table": cause_table(atts, n),
-        "by_evidence": {k: {"n": v, "pct_of_failures": pct(v, len(fails)),
-                            "pct_of_rows": pct(v, n)}
-                        for k, v in by_evidence.most_common()},
-        "by_component": {c: {"n": by_component[c],
-                             "pct_of_failures": pct(by_component[c], len(fails)),
-                             "pct_of_rows": pct(by_component[c], n)}
-                         for c in COMPONENTS},
-        # More than one term would each have flipped the outcome on its own
-        "overdetermined": sum(len(a.get("decisive") or []) >= 2 for a in atts),
+        # Descriptive, not causes: how often each kind of term sided with the
+        # chosen object, whatever else did
+        "terms_favouring_chosen": {
+            "class": sum(any(t["kind"] == "class" and t["favours"] == "chosen"
+                             for t in a["terms"]) for a in scored),
+            "colour": sum(any(t["kind"] == "colour" and t["favours"] == "chosen"
+                              for t in a["terms"]) for a in scored),
+            "relation": sum(any(t["kind"] == "relation" and t["favours"] == "chosen"
+                                for t in a["terms"]) for a in scored),
+            "by_relation": [[k, v] for k, v in relation_counts.most_common()],
+        },
         "rebuild_mismatches": sum(a.get("rebuilt_ok") is False for a in atts),
-        "top_terms": [[k, v] for k, v in Counter(
-            a.get("term") for a in atts if a["evidence"] == "condition").most_common(15)],
     }
     with_oracle = [r for r in fails if "oracle_correct" in r]
     if with_oracle:
-        cls = [r for r in with_oracle if r["attribution"]["evidence"] == "class"]
-        rest = [r for r in with_oracle if r["attribution"]["evidence"] != "class"]
-        # The oracle head is an independent check of the class attribution
+        # The oracle head (target's label as head) is an independent check:
+        # it should fix many class failures and few condition-only ones
         out["oracle_head_check"] = {
-            "class_cause": {"n": len(cls), "fixed_by_oracle": sum(r["oracle_correct"] for r in cls)},
-            "other_causes": {"n": len(rest),
-                             "fixed_by_oracle": sum(r["oracle_correct"] for r in rest)}}
+            c: {"n": sum(r["attribution"]["cause"] == c for r in with_oracle),
+                "fixed_by_oracle": sum(r["oracle_correct"] for r in with_oracle
+                                       if r["attribution"]["cause"] == c)}
+            for c in ("class", "conditions", "class_and_conditions", "tie")}
     return out
 
 
@@ -426,8 +427,8 @@ def oracle_summary(records, fails):
 
 
 def write_failures(path, records):
-    cols = ["key", "scan_id", "target_id", "pred_id", "cause", "evidence", "origin",
-            "component", "decisive_terms", "category", "target_label",
+    cols = ["key", "scan_id", "target_id", "pred_id", "cause", "favour_chosen",
+            "favour_target", "category", "target_label",
             "pred_label", "target_raw_label", "pred_raw_label", "head", "n_same_class", "hard", "view_dependent", "sentence",
             "against", "decisive", "against_tags", "factors", "dropped_cues",
             "colour_words", "target_membership", "oracle_correct", "program"]
@@ -441,9 +442,9 @@ def write_failures(path, records):
             att = r.get("attribution") or {}
             w.writerow({
                 **{c: r.get(c, "") for c in cols},
-                "cause": att.get("cause", ""), "evidence": att.get("evidence", ""),
-                "origin": att.get("origin", ""), "component": att.get("component", ""),
-                "decisive_terms": "; ".join(att.get("decisive") or []),
+                "cause": att.get("cause", ""),
+                "favour_chosen": "; ".join(att.get("favour_chosen") or []),
+                "favour_target": "; ".join(att.get("favour_target") or []),
                 "against": "; ".join(r.get("against", [])),
                 "decisive": "; ".join(f["name"] for f in facs if f.get("decisive")),
                 "against_tags": "; ".join(sorted({t for f in facs if f["prefers"] == "winner"
@@ -460,12 +461,10 @@ def print_summary(report):
     print(f"\n{report['n_rows']} rows, accuracy {report['accuracy']}%, "
           f"{report['n_failures']} failures  (excluded: {report['excluded']})")
     att = report["attribution"]
-    print("\n  cause of each failure (outcome-based)                         n  % fail  % rows")
+    print("\n  cause of each failure                                       n  % fail  % rows")
     for row in att["table"]:
-        print(f"  {row['cause'][:60]:<60}{row['n']:>5}{row['pct_of_failures']:>8}"
+        print(f"  {row['label'][:58]:<58}{row['n']:>5}{row['pct_of_failures']:>8}"
               f"{row['pct_of_rows']:>8}")
-    print("  by component: " + ", ".join(f"{c} {v['n']} ({v['pct_of_failures']}%)"
-                                         for c, v in att["by_component"].items()))
     if att["rebuild_mismatches"]:
         print(f"  WARNING {att['rebuild_mismatches']} failures whose score terms do "
               "not multiply back to the engine's score")
