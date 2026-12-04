@@ -235,8 +235,12 @@ def cmd_run(args) -> int:
 
     manifest = load_manifest(out_dir)
     if manifest.get("population") not in (None, keys):
-        sys.exit(f"{_rel(out_dir / MANIFEST)} was scored on other rows; "
-                 "pass a different --out-dir")
+        before, now = set(manifest["population"]), set(keys)
+        sys.exit(f"{_rel(out_dir / MANIFEST)} was scored on other rows "
+                 f"({len(before)} rows there, {len(now)} in these parses: "
+                 f"{len(now - before)} only here, {len(before - now)} only there); "
+                 "every cell must cover the same expressions. Regenerate the parses "
+                 "on the same rows, or pass a different --out-dir")
     if manifest.get("totals") not in (None, totals):
         sys.exit(f"{_rel(out_dir / MANIFEST)} used --totals {manifest['totals']}")
     manifest.update(split=split, totals=totals, population=keys)

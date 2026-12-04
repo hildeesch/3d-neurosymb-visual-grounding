@@ -36,9 +36,11 @@ def test_rows_match_by_index_or_text_and_keep_programs(tmp_path, monkeypatch):
     assert I.main(["--source", str(src), "--corpus", str(corpus(tmp_path)),
                    "--out", str(out)]) == 0
     got = [json.loads(l) for l in open(out)]
-    assert [r["row_idx"] for r in got] == [0, 1, 2]
+    # every test expression, the ones LaSP has no program for as failures
+    assert [r["row_idx"] for r in got] == [0, 1, 2, 3, 4]
     assert got[0]["json_obj"] == prog and got[1]["json_obj"] == prog   # parsed from str
     assert got[2]["json_obj"] is None and got[1]["sentence"] == "the chair number 1"
+    assert got[3]["json_obj"] is None and got[3]["source"] == "lasp_gpt4o:missing"
     meta = json.loads(open(str(out) + ".meta.json").read())
     assert meta["matching"]["by_index"] == 2 and meta["matching"]["by_text"] == 1
     assert meta["matching"]["test_rows_without_lasp_parse"] == 2

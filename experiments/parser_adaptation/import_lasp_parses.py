@@ -90,7 +90,15 @@ def match(rows: list[dict], corpus: list[dict]) -> tuple[list[dict], Counter]:
         out.append({"row_idx": c["row_idx"], "scan_id": c["scan_id"],
                     "target_id": c["target_id"], "sentence": c["utterance"],
                     "json_obj": prog, "source": "lasp_gpt4o"})
+    # One row per test expression, like our own parses files, so every
+    # parser arm covers the same rows; an expression LaSP released no program
+    # for counts as a failure (no program)
     stats["test_rows_without_lasp_parse"] = len(corpus) - len(seen)
+    for c in corpus:
+        if c["row_idx"] not in seen:
+            out.append({"row_idx": c["row_idx"], "scan_id": c["scan_id"],
+                        "target_id": c["target_id"], "sentence": c["utterance"],
+                        "json_obj": None, "source": "lasp_gpt4o:missing"})
     return sorted(out, key=lambda r: r["row_idx"]), stats
 
 
