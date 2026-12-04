@@ -76,3 +76,25 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
     fs = payload["tables"]["full_system"]
     assert fs["levels"]["parser"]["full"] == "student"     # no dev selection: default
     assert "full_system_cells" in payload["missing"]
+
+
+def test_bold_and_flipped_rows():
+    assert P.best_marks([1.0, 2.004, 2.0, None]) == [False, True, True, False]
+    assert P.best_marks([3, 1, 1], "min", 0) == [False, True, True]
+    assert P.bold("65.23", True) == r"\textbf{65.23}" and P.bold("–", True) == "–"
+    fs = {"ablation": [
+        {"row": "full", "accuracy_pp": 68.0, "time_s": 1.10, "tokens": 1299.2,
+         "n_failures": 2389, "causes_pct_of_failures": {"tie": 0.7, "conditions": 72.7},
+         "causes_n": {"tie": 16, "conditions": 1737}},
+        {"row": "baseline", "accuracy_pp": 64.5, "time_s": 1.18, "tokens": 1303.0,
+         "vs_full": {"full_minus_row_pp": 3.5, "p_exact": 1e-9}, "n_failures": 2658,
+         "causes_pct_of_failures": {"tie": 4.8, "conditions": 76.1},
+         "causes_n": {"tie": 127, "conditions": 2022}}]}
+    head, body = P.ablation_rows_flipped(fs)
+    assert head == ["", "Full", "Baseline"]
+    rows = {r[0]: r for r in body}
+    assert rows["Accuracy (%)"][1] == r"\textbf{68.00}"
+    assert rows["Time (s)"][1] == r"\textbf{1.10}" and rows["Tokens"][2] == "1303"
+    assert rows["Δ (pp)"][1] == "--" and rows["Δ (pp)"][2] == "+3.50"
+    assert rows["C3 (%)"][1:] == ["0.7", "4.8"] and "C5 (%)" in rows
+    assert P.CAUSE_NUMBER["class_and_conditions"] == "C6"

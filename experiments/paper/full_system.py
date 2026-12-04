@@ -175,6 +175,9 @@ def build(full_parser=None, baseline_parser=None, full_executor=None,
             e["p_holm"] = p
         study["interactions"] = effects
 
+    if y:
+        study["configurations"] = configurations(levels, y, manifest, kw)
+
     full_cell = cell_of(levels)
     for name, swap in ROWS:
         cell = cell_of(levels, swap)
@@ -195,6 +198,48 @@ def build(full_parser=None, baseline_parser=None, full_executor=None,
         row.update(cost(cell, missing))
         study["ablation"].append(row)
     return study, missing
+
+
+#: The 2^3 configurations, from the baseline up: which interventions are on
+COMBOS = ((), ("parser",), ("representation",), ("executor",),
+          ("parser", "representation"), ("parser", "executor"),
+          ("representation", "executor"), COMPONENTS)
+
+
+def configurations(levels: dict, y: dict, manifest: dict, kw: dict) -> list[dict]:
+    """Every configuration: accuracy, Δ vs the baseline, and its interaction.
+
+    For a configuration with two or more interventions on, the interaction is
+    its Δ minus the sum of the Δs of those interventions added alone, i.e. the
+    per-expression contrast y_S - sum_{i in S} y_i + (|S| - 1) y_baseline;
+    positive = they help more together than the sum of their separate gains.
+    Exact sign-flip tests; Holm over the interaction rows.
+    """
+    base = cell_of(levels, COMPONENTS)
+    rows = []
+    for on in COMBOS:
+        cell = cell_of(levels, tuple(f for f in COMPONENTS if f not in on))
+        row = {"on": list(on), "cell": cell.name,
+               "accuracy_pp": 100 * float(y[cell].mean())}
+        entry = manifest["cells"].get(cell.name)
+        if entry:
+            row["strata"] = {k: 100 * v["correct"] / v["total"]
+                             for k, v in entry["scores"].items() if v.get("total")}
+        if on:
+            c = S.simple_contrast(y[cell], y[base], **kw)
+            row["vs_baseline"] = {"delta_pp": c["estimate_pp"], "p_exact": c["p_exact"],
+                                  "wins": c["wins"], "losses": c["losses"]}
+        if len(on) >= 2:
+            weights = {cell: 1, base: len(on) - 1}
+            for f in on:
+                weights[cell_of(levels, tuple(g for g in COMPONENTS if g != f))] = -1
+            c = S.contrast(y, weights, **kw)
+            row["interaction"] = {"delta_pp": c["estimate_pp"], "p_exact": c["p_exact"]}
+        rows.append(row)
+    inter = [r for r in rows if "interaction" in r]
+    for r, p in zip(inter, S.holm([r["interaction"]["p_exact"] for r in inter])):
+        r["interaction"]["p_holm"] = p
+    return rows
 
 
 def causes(cell: D.Cell, missing: list) -> dict:
@@ -261,6 +306,9 @@ def cost(cell: D.Cell, missing: list) -> dict:
 ROW_LABELS = {"full": "Full system", "parser": "w/o parser intervention",
               "representation": "w/o scene-encoder interventions",
               "executor": "w/o executor intervention", "baseline": "Baseline"}
+#: Short column heads of the flipped ablation table
+ROW_SHORT = {"full": "Full", "parser": "w/o P", "representation": "w/o R",
+             "executor": "w/o E", "baseline": "Baseline"}
 CAUSE_SHORT = {"no_program": "No prog.", "execution_error": "Exec. err.",
                "tie": "Tie", "class": "Class", "conditions": "Cond.",
                "class_and_conditions": "Class+cond.", "unexplained": "Unexpl."}

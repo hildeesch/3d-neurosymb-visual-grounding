@@ -112,3 +112,24 @@ def test_defaults_pick_best_dev_student_and_executor(tmp_path, monkeypatch):
 def test_reads_the_ablation_tools_manifest():
     from experiments.ablation import cli
     assert F.MANIFEST == cli.MANIFEST
+
+
+def test_configurations_and_interactions(tmp_path, monkeypatch):
+    setup(tmp_path, monkeypatch)
+    study, _ = F.build(FULL, None, "thesis", n_boot=200)
+    conf = study["configurations"]
+    assert [tuple(r["on"]) for r in conf] == list(F.COMBOS)
+    assert conf[0]["cell"] == f"{BASE}__lasp__lasp" and "vs_baseline" not in conf[0]
+    assert conf[-1]["cell"] == f"{FULL}__extended__thesis"
+    d = {tuple(r["on"]): r for r in conf}
+    singles = sum(d[(f,)]["vs_baseline"]["delta_pp"] for f in F.COMPONENTS)
+    full = d[F.COMPONENTS]
+    # interaction of the full system = its delta minus the three single deltas
+    assert abs(full["interaction"]["delta_pp"]
+               - (full["vs_baseline"]["delta_pp"] - singles)) < 1e-9
+    pr = d[("parser", "representation")]
+    assert abs(pr["interaction"]["delta_pp"]
+               - (pr["vs_baseline"]["delta_pp"] - d[("parser",)]["vs_baseline"]["delta_pp"]
+                  - d[("representation",)]["vs_baseline"]["delta_pp"])) < 1e-9
+    assert sum("interaction" in r for r in conf) == 4
+    assert all("p_holm" in r["interaction"] for r in conf if "interaction" in r)

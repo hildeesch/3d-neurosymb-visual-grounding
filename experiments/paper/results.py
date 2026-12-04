@@ -87,6 +87,29 @@ class Inputs:
         return data
 
 
+#: Fixed cause numbers, shared by the failure table and the ablation table
+CAUSE_NUMBER = {c: f"C{i}" for i, c in enumerate(
+    ("no_program", "execution_error", "tie", "class", "conditions",
+     "class_and_conditions", "unexplained"), 1)}
+
+
+def best_marks(values, mode="max", digits=2) -> list[bool]:
+    """Which entries to bold: the best displayed value (ties all bold)."""
+    shown = [None if v is None else round(v, digits) for v in values]
+    present = [v for v in shown if v is not None]
+    if not present:
+        return [False] * len(values)
+    best = max(present) if mode == "max" else min(present)
+    return [v is not None and v == best for v in shown]
+
+
+def bold(text: str, on: bool, tex: bool = True) -> str:
+    if not on or text in ("–", "--"):
+        return text
+    return rf"\textbf{{{text}}}" if tex else f"**{text}**"
+
+
+
 def fmt(v, digits=2, signed=False) -> str:
     if v is None:
         return "–"
@@ -298,59 +321,109 @@ def render_md(t, inp, args) -> str:
           "and tokens were measured by LaSP on an RTX 4090 with the API, ours on "
           "this machine.", ""]
     L += ["## Scene encoders (dev: each intervention added to the baseline)", ""]
-    L += md_table(["Arm", "Accuracy", "Δ vs baseline (pp)", "95% CI", "p (Holm)"],
-                  [[r["label"], fmt(r["accuracy"]), fmt(r["delta"], signed=True),
-                    "–" if not r["ci"] else f"[{r['ci'][0]:+.2f}, {r['ci'][1]:+.2f}]",
-                    p_fmt(r["p"])] for r in t["encoders"]])
+    enc = t["encoders"]
+    marks = best_marks([r["accuracy"] for r in enc])
+    L += md_table(["Arm", "Accuracy", "Δ vs baseline (pp)", "p (Holm)"],
+                  [[r["label"], bold(fmt(r["accuracy"]), m, tex=False),
+                    fmt(r["delta"], signed=True), p_fmt(r["p"])]
+                   for r, m in zip(enc, marks)])
     L += ["", "## Executor calibration", ""]
-    L += md_table(["Mapping", "Dev", "Dev (CV)", *[f"Test {h}" for h in STRATA_HEAD],
+    ex = t["executor"]
+    cols = ["dev", *[f"test_{k}" for k in STRATA]]
+    marks = {c: best_marks([r.get(c) for r in ex]) for c in cols}
+    L += md_table(["Mapping", "Dev", *[f"Test {h}" for h in STRATA_HEAD],
                    "Δ vs all-sigmoid", "p"],
-                  [[r["label"], fmt(r["dev"]), fmt(r["dev_cv"]),
-                    *[fmt(r.get(f"test_{s}")) for s in STRATA],
+                  [[r["label"], *[bold(fmt(r.get(c)), marks[c][i], tex=False) for c in cols],
                     fmt(r.get("delta"), signed=True), p_fmt(r.get("p"))]
-                   for r in t["executor"]])
+                   for i, r in enumerate(ex)])
     if t.get("selected_softmax") is not None:
         L += ["", f"Best mix (dev): softmax on {', '.join(t['selected_softmax']) or 'none'}; "
               "sigmoid on every other relation."]
     fs = t.get("full_system") or {}
-    if fs:
-        lv = fs["levels"]
+    if fs.get("configurations"):
+        L += ["", "## Full system: interactions (test)", "",
+              "Every combination of the three interventions (P = parser, R = scene "
+              "encoders, E = executor). Δ = row − baseline (pp). Interaction = Δ minus "
+              "the sum of the Δs of its interventions added alone; p Holm-corrected "
+              "over the interaction rows.", ""]
+        L += md_table(["Configuration", *STRATA_HEAD, "Δ", "p", "Interaction", "p (Holm)"],
+                      interaction_rows(fs, tex=False))
+    if fs and fs.get("ablation"):
         L += ["", "## Full system: ablation (test)", "",
               f"Full system: {fs['labels']['parser']['full']}, extended representation, "
-              f"{lv['executor']['full']} executor. Baseline: "
+              f"{fs['levels']['executor']['full']} executor. Baseline: "
               f"{fs['labels']['parser']['baseline']}, LaSP representation, LaSP executor. "
-              "Cause columns: % of that row's failures (as in the failure table); "
-              "time = parse + grounding per query.", ""]
-        cols = full_system.cause_columns(fs)
-        L += md_table(["System", *STRATA_HEAD, "Δ full − row", "p", "Time (s)", "Tokens",
-                       *[full_system.CAUSE_SHORT[c] + " %" for c in cols]],
-                      [[full_system.ROW_LABELS[r["row"]],
-                        *[fmt((r.get("strata") or {}).get(k)) for k in STRATA],
-                        fmt((r.get("vs_full") or {}).get("full_minus_row_pp"), signed=True),
-                        p_fmt((r.get("vs_full") or {}).get("p_exact")),
-                        fmt(r.get("time_s")), fmt(r.get("tokens"), 0),
-                        *[fmt((r.get("causes_pct_of_failures") or {}).get(c), 1)
-                          for c in cols]] for r in fs["ablation"]])
-        L += ["", "## Full system: interactions (test, 2^3 design)", ""]
-        L += md_table(["Effect", "Estimate (pp)", "95% CI", "p", "p (Holm)"],
-                      [[e["effect"], fmt(e["estimate_pp"], signed=True),
-                        f"[{e['ci95_pp'][0]:+.2f}, {e['ci95_pp'][1]:+.2f}]",
-                        p_fmt(e["p_exact"]), p_fmt(e.get("p_holm"))]
-                       for e in fs["interactions"]])
+              "Δ = full − column. Causes: % of that column's failures (numbers as in "
+              "the failure table).", ""]
+        head, body = ablation_rows_flipped(fs, tex=False)
+        L += md_table(head, body)
     L += ["", "## Causes of the full system's test failures", ""]
     f = t.get("failure_summary") or {}
     if f:
         L += [f"{f['n_failures']} failures of {f['n_rows']} rows "
               f"(accuracy {f['accuracy']}%). A term favours the chosen object when "
               "it scores it above the target.", ""]
-    L += md_table(["Cause", "n", "% failures", "% rows"],
-                  [[r["label"], str(r["n"]), fmt(r["pct_of_failures"]),
-                    fmt(r["pct_of_rows"])] for r in t["failures"]])
+    L += md_table(["#", "Cause", "n", "% failures", "% rows"],
+                  [[CAUSE_NUMBER[r["cause"]], r["label"], str(r["n"]),
+                    fmt(r["pct_of_failures"]), fmt(r["pct_of_rows"])]
+                   for r in t["failures"] if r["cause"] != "unexplained" or r["n"]])
     if inp.missing:
         L += ["", "## Missing inputs", ""]
         for key, m in inp.missing.items():
             L += [f"- {key}: `{m['path']}`", f"  `{m['command']}`"]
     return "\n".join(L) + "\n"
+
+
+def config_label(on, tex=True) -> str:
+    if not on:
+        return "Baseline"
+    if len(on) == 3:
+        return "Full system"
+    short = {"parser": "P", "representation": "R", "executor": "E"}
+    return " + ".join(["Baseline", *[short[f] for f in on]]).replace("Baseline + ", "+ ")
+
+
+def interaction_rows(fs, tex=True) -> list[list[str]]:
+    rows = fs["configurations"]
+    acc = {k: [(r.get("strata") or {}).get(k, r["accuracy_pp"] if k == "overall" else None)
+               for r in rows] for k in STRATA}
+    marks = {k: best_marks(v) for k, v in acc.items()}
+    out = []
+    for i, r in enumerate(rows):
+        vs, ia = r.get("vs_baseline") or {}, r.get("interaction") or {}
+        out.append([config_label(r["on"], tex),
+                    *[bold(fmt(acc[k][i]), marks[k][i], tex) for k in STRATA],
+                    fmt(vs.get("delta_pp"), signed=True) if vs else "--",
+                    p_fmt(vs.get("p_exact")) if vs else "--",
+                    fmt(ia.get("delta_pp"), signed=True) if ia else "--",
+                    p_fmt(ia.get("p_holm")) if ia else "--"])
+    return out
+
+
+def ablation_rows_flipped(fs, tex=True) -> tuple[list[str], list[list[str]]]:
+    """Rows = measures and causes, columns = the five systems."""
+    rows = fs["ablation"]
+    head = ["", *[full_system.ROW_SHORT[r["row"]] for r in rows]]
+
+    def line(label, values, digits=2, mode=None, signed=False):
+        marks = best_marks(values, mode, digits) if mode else [False] * len(values)
+        return [label, *[bold(fmt(v, digits, signed), m, tex) if v is not None else "--"
+                         for v, m in zip(values, marks)]]
+
+    body = [line("Accuracy (%)", [r.get("accuracy_pp") for r in rows], mode="max"),
+            line("Δ (pp)", [(r.get("vs_full") or {}).get("full_minus_row_pp")
+                            for r in rows], signed=True),
+            ["p", *[p_fmt((r.get("vs_full") or {}).get("p_exact")) if r.get("vs_full")
+                    else "--" for r in rows]],
+            line("Time (s)", [r.get("time_s") for r in rows], mode="min"),
+            line("Tokens", [r.get("tokens") for r in rows], digits=0, mode="min"),
+            ["Failures (n)", *[str(r["n_failures"]) if r.get("n_failures") is not None
+                               else "--" for r in rows]]]
+    for c in full_system.cause_columns(fs):
+        body.append(line(f"{CAUSE_NUMBER[c]} (%)",
+                         [(r.get("causes_pct_of_failures") or {}).get(c) for r in rows],
+                         digits=1))
+    return head, body
 
 
 def tex_escape(s: str) -> str:
@@ -364,85 +437,109 @@ def tex_escape(s: str) -> str:
 def render_tex(t, args) -> str:
     L = ["% Generated by experiments/paper/results.py -- do not edit by hand",
          "% \\usepackage{booktabs}", ""]
+
+    # Table: parsers. Bold = best of our parsers (LaSP's reference row excluded)
+    ours = [r for r in t["parser"] if r["source"] == "this work"]
+    marks = {k: best_marks([r[k] for r in ours], digits=1) for k in STRATA}
+    marks["tokens"] = best_marks([r["tokens"] for r in ours], "min", 0)
+    marks["time_s"] = best_marks([r["time_s"] for r in ours], "min")
     L += [r"\begin{table}[t]", r"\centering",
           r"\caption{Visual grounding accuracy (\%) on Nr3D test per semantic parser, "
-          r"with tokens and grounding time per query.}", r"\label{table:parser}",
+          r"with tokens and grounding time per query. Best of our parsers in bold.}",
+          r"\label{table:parser}",
           r"\resizebox{\columnwidth}{!}{%", r"\begin{tabular}{lrrrrrrr}", r"\toprule",
           r"Parser & Overall & Easy & Hard & VD & VI & Tokens & Time (s) \\", r"\midrule"]
+    j = 0
     for i, r in enumerate(t["parser"]):
         if i == 3:
             L.append(r"\midrule")
-        label = tex_escape(r["label"]) + ("$^\\dagger$" if r["source"] != "this work" else "")
-        L.append(" & ".join([label, *[fmt(r[s], 1) for s in STRATA],
-                             "–" if r["tokens"] is None else f"{r['tokens']:.0f}",
-                             fmt(r["time_s"])]) + r" \\")
+        if r["source"] != "this work":
+            cells = [fmt(r[k], 1) for k in STRATA] + [
+                "–" if r["tokens"] is None else f"{r['tokens']:.0f}", fmt(r["time_s"])]
+            label = tex_escape(r["label"]) + "$^\\dagger$"
+        else:
+            cells = [bold(fmt(r[k], 1), marks[k][j]) for k in STRATA] + [
+                bold("–" if r["tokens"] is None else f"{r['tokens']:.0f}", marks["tokens"][j]),
+                bold(fmt(r["time_s"]), marks["time_s"][j])]
+            label = tex_escape(r["label"])
+            j += 1
+        L.append(" & ".join([label, *cells]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}}",
           r"\\[2pt]{\footnotesize $^\dagger$Reported by LaSP~\cite{lasp} (GT labels, "
           r"without VLM); its own representation and executor.}", r"\end{table}", ""]
+
+    # Table: executor
+    ex = t["executor"]
+    cols = ("dev", "test_overall")
+    marks = {c: best_marks([r.get(c) for r in ex]) for c in cols}
     L += [r"\begin{table}[t]", r"\centering",
           r"\caption{Executor calibration: accuracy (\%) on Nr3D dev and test.}",
-          r"\label{table:executor}", r"\begin{tabular}{lrrr}", r"\toprule",
-          r"Mapping & Dev & Dev (CV) & Test \\", r"\midrule"]
-    for r in t["executor"]:
-        L.append(" & ".join([tex_escape(r["label"]), fmt(r["dev"]), fmt(r["dev_cv"]),
-                             fmt(r.get("test_overall"))]) + r" \\")
+          r"\label{table:executor}", r"\begin{tabular}{lrr}", r"\toprule",
+          r"Mapping & Dev & Test \\", r"\midrule"]
+    for i, r in enumerate(ex):
+        L.append(" & ".join([tex_escape(r["label"]),
+                             *[bold(fmt(r.get(c)), marks[c][i]) for c in cols]]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+
+    # Table: scene encoders (dev)
+    enc = t["encoders"]
+    marks = best_marks([r["accuracy"] for r in enc])
     L += [r"\begin{table}[t]", r"\centering",
           r"\caption{Scene-encoder interventions on Nr3D dev, each added alone to "
           r"the baseline (all interventions off). $\Delta$ = row $-$ baseline, in "
           r"percentage points; $p$: exact McNemar, Holm-corrected.}",
           r"\label{table:encoders}", r"\small", r"\begin{tabular}{@{}lrrr@{}}",
           r"\toprule", r"Representation & Acc. & $\Delta$ & $p$ \\", r"\midrule"]
-    for r in t["encoders"]:
+    for r, m in zip(enc, marks):
         if r["arm"] == "all":
             L.append(r"\midrule")
         label = {"baseline": "Baseline", "all": "All interventions"}.get(
             r["arm"], tex_escape(r["label"]))
-        L.append(" & ".join([label, fmt(r["accuracy"]), fmt(r["delta"], signed=True)
-                             if r["delta"] is not None else "--",
+        L.append(" & ".join([label, bold(fmt(r["accuracy"]), m),
+                             fmt(r["delta"], signed=True) if r["delta"] is not None else "--",
                              p_fmt(r["p"]) if r["p"] is not None else "--"]) + r" \\")
         if r["arm"] == "baseline":
             L.append(r"\midrule")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+
     fs = t.get("full_system") or {}
-    if fs and fs["ablation"]:
-        cols = full_system.cause_columns(fs)
+    # Table: interactions (every configuration, from the baseline up)
+    if fs.get("configurations"):
         L += [r"\begin{table*}[t]", r"\centering",
-              r"\caption{Ablation of the full system on Nr3D test: each row sets one "
-              r"component to its baseline level. $\Delta$ = full system $-$ row (pp); "
-              r"cause columns give the share of that row's failures per cause.}",
-              r"\label{table:full_ablation}", r"\small",
-              r"\begin{tabular}{@{}l" + "r" * (5 + len(cols)) + r"@{}}", r"\toprule",
-              " & ".join(["System", "Acc.", r"$\Delta$", "$p$", "Time (s)", "Tokens",
-                          *[full_system.CAUSE_SHORT[c] for c in cols]]) + r" \\",
-              r"\midrule"]
-        for r in fs["ablation"]:
-            if r["row"] == "baseline":
-                L.append(r"\midrule")
-            vs = r.get("vs_full") or {}
-            L.append(" & ".join([
-                full_system.ROW_LABELS[r["row"]], fmt(r.get("accuracy_pp")),
-                fmt(vs.get("full_minus_row_pp"), signed=True) if vs else "--",
-                p_fmt(vs.get("p_exact")) if vs else "--",
-                fmt(r.get("time_s")), fmt(r.get("tokens"), 0),
-                *[fmt((r.get("causes_pct_of_failures") or {}).get(c), 1) for c in cols]])
-                + r" \\")
-        L += [r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""]
-        names = {"parser": "P", "representation": "R", "executor": "E"}
-        L += [r"\begin{table}[t]", r"\centering",
-              r"\caption{Interactions of the three interventions on Nr3D test "
-              r"(P = parser, R = scene encoders, E = executor; 2$^3$ design, effects "
-              r"in pp; $p$ exact sign-flip, Holm over the interactions).}",
+              r"\caption{Every combination of the three interventions on Nr3D test "
+              r"(P = parser, R = scene encoders, E = executor). $\Delta$ = row $-$ "
+              r"baseline (pp), exact McNemar. Interaction = $\Delta$ minus the sum of "
+              r"the $\Delta$s of its interventions added alone (positive: they gain "
+              r"more together); exact sign-flip, Holm-corrected. Best in bold.}",
               r"\label{table:interactions}", r"\small",
-              r"\begin{tabular}{@{}lrrr@{}}", r"\toprule",
-              r"Effect & Estimate & 95\% CI & $p$ \\", r"\midrule"]
-        for e in fs["interactions"]:
-            label = r" $\times$ ".join(names[f] for f in e["effect"].split(" x "))
-            p = e.get("p_holm", e["p_exact"])
-            L.append(" & ".join([label, fmt(e["estimate_pp"], signed=True),
-                                 f"[{e['ci95_pp'][0]:+.2f}, {e['ci95_pp'][1]:+.2f}]",
-                                 p_fmt(p)]) + r" \\")
+              r"\begin{tabular}{@{}lrrrrrrrrr@{}}", r"\toprule",
+              r"Configuration & Overall & Easy & Hard & VD & VI & $\Delta$ & $p$ & "
+              r"Interaction & $p$ \\", r"\midrule"]
+        for i, row in enumerate(interaction_rows(fs)):
+            if i in (1, 4, 7):
+                L.append(r"\midrule")
+            L.append(" & ".join(row) + r" \\")
+        L += [r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""]
+
+    # Table: ablation, flipped (rows = measures and causes, columns = systems)
+    if fs.get("ablation"):
+        head, body = ablation_rows_flipped(fs)
+        L += [r"\begin{table}[t]", r"\centering",
+              r"\caption{Ablation of the full system on Nr3D test: each column sets "
+              r"one intervention to its baseline level (P = parser, R = scene encoders, "
+              r"E = executor). $\Delta$ = full system $-$ column (pp), exact McNemar. "
+              r"C1--C6: share of that column's failures per cause, numbered as in "
+              r"Table~\ref{table:failures}. Best in bold.}",
+              r"\label{table:full_ablation}", r"\small",
+              r"\begin{tabular}{@{}l" + "r" * (len(head) - 1) + r"@{}}", r"\toprule",
+              " & ".join(head) + r" \\", r"\midrule"]
+        for i, row in enumerate(body):
+            if row[0] == "Failures (n)":
+                L.append(r"\midrule")
+            L.append(" & ".join([tex_escape(row[0]), *row[1:]]) + r" \\")
         L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+
+    # Table: failure causes, numbered
     f = t.get("failure_summary") or {}
     n_fail = f.get("n_failures")
     L += [r"\begin{table}[t]", r"\centering",
@@ -450,12 +547,12 @@ def render_tex(t, args) -> str:
           + (f" ($n = {n_fail:,}$)".replace(",", "{,}") if n_fail else "")
           + r". A term favours the chosen object when it scores that object above "
           r"the target. Conditions are relations and colour.}",
-          r"\label{table:failures}", r"\small", r"\begin{tabular}{@{}lrr@{}}",
-          r"\toprule", r"Cause & $n$ & \% \\", r"\midrule"]
+          r"\label{table:failures}", r"\small", r"\begin{tabular}{@{}llrr@{}}",
+          r"\toprule", r"\# & Cause & $n$ & \% \\", r"\midrule"]
     for r in t["failures"]:
         if r["cause"] == "unexplained" and r["n"] == 0:
             continue
-        L.append(" & ".join([tex_escape(r["label"]), str(r["n"]),
+        L.append(" & ".join([CAUSE_NUMBER[r["cause"]], tex_escape(r["label"]), str(r["n"]),
                              fmt(r["pct_of_failures"], 1)]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
     return "\n".join(L)
