@@ -55,7 +55,7 @@ from grounding.resolution.harness import feature_relpath
 from experiments.parser_adaptation import teacher_student_grid as grid
 from grounding.parsing.models import STUDENTS, TEACHERS as TEACHER_MODELS
 
-__all__ = ["ParserArm", "PARSER_ARMS", "PARSERS", "TEACHER_PARSERS",
+__all__ = ["ParserArm", "PARSER_ARMS", "PARSERS", "TEACHER_PARSERS", "EXTERNAL_PARSERS",
            "STUDENT_PARSERS", "DEFAULT_PARSERS", "GRID_TEACHERS", "GRID_STUDENTS",
            "ZERO_SHOT", "REPRESENTATION_LEVELS", "EXECUTOR_LEVELS", "FULL",
            "FACTORS", "PARSER_ATTRIBUTES", "DEFAULT_EXECUTORS", "SELECTED_MAPPING", "Cell", "cells", "cell_command",
@@ -92,6 +92,9 @@ def _arms() -> dict[str, ParserArm]:
     arms["teacher_gpt4o"] = ParserArm("teacher_gpt4o", "gpt4o", None,
                                       "GPT-4o (zero-shot, no grammar)",
                                       grid.teacher_parses_path("gpt4o", False))
+    # LaSP's released GPT-4o programs, as LaSP wrote them (import_lasp_parses.py)
+    arms["lasp_gpt4o"] = ParserArm("lasp_gpt4o", "lasp", None, "GPT-4o (LaSP)",
+                                   "data/parses/test/nr3d_test_lasp_gpt4o.jsonl")
     return arms
 
 
@@ -100,12 +103,16 @@ def _arms() -> dict[str, ParserArm]:
 #: --teacher`` writes.
 PARSER_ARMS: dict[str, ParserArm] = _arms()
 PARSERS = {name: arm.parses for name, arm in PARSER_ARMS.items()}
+#: Parsers whose programs come from elsewhere, imported rather than generated
+EXTERNAL_PARSERS = {"lasp_gpt4o":
+                    "python -m experiments.parser_adaptation.import_lasp_parses"}
 TEACHER_PARSERS = {name: arm.teacher for name, arm in PARSER_ARMS.items()
-                   if arm.student is None}
+                   if arm.student is None and name not in EXTERNAL_PARSERS}
 STUDENT_PARSERS = {name: (arm.student, arm.teacher)
                    for name, arm in PARSER_ARMS.items() if arm.student is not None}
 #: What ``run`` scores without --parsers: the whole local grid. GPT-4o is opt-in.
-DEFAULT_PARSERS = [name for name in PARSERS if name != "teacher_gpt4o"]
+DEFAULT_PARSERS = [name for name in PARSERS
+                   if name != "teacher_gpt4o" and name not in EXTERNAL_PARSERS]
 
 #: Attributes of the parser level that designs can treat as factors
 PARSER_ATTRIBUTES = ("teacher", "student")
@@ -117,7 +124,7 @@ def model_label(key: str) -> str:
         return TEACHER_MODELS[key].label
     if key in STUDENTS:
         return STUDENTS[key].label
-    return {"gpt4o": "GPT-4o"}.get(key, key)
+    return {"gpt4o": "GPT-4o", "lasp": "GPT-4o (LaSP)"}.get(key, key)
 
 
 def grid_arms() -> dict[tuple[str, str], str]:
@@ -224,6 +231,8 @@ def default_parses(parser: str) -> str:
 
 def parses_for(parser: str, constrained: bool = True) -> str:
     """Default test parses of an arm, with or without the grammar."""
+    if parser in EXTERNAL_PARSERS:
+        return PARSER_ARMS[parser].parses       # imported: no grammar variant
     if parser in STUDENT_PARSERS:
         student, teacher = STUDENT_PARSERS[parser]
         return grid.Pair(student, teacher).parses(constrained)

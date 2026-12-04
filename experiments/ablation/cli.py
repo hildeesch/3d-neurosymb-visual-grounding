@@ -107,8 +107,10 @@ def missing_teacher_commands(paths: dict[str, Path],
 
 
 def missing_student_hints(paths: dict[str, Path]) -> list[str]:
-    return [f"{name}: {D.student_parse_hint(name)}" for name, path in paths.items()
-            if not path.exists() and name in D.STUDENT_PARSERS]
+    return ([f"{name}: {D.student_parse_hint(name)}" for name, path in paths.items()
+             if not path.exists() and name in D.STUDENT_PARSERS]
+            + [f"{name}: {D.EXTERNAL_PARSERS[name]}" for name, path in paths.items()
+               if not path.exists() and name in D.EXTERNAL_PARSERS])
 
 
 def check_inputs(paths: dict[str, Path], requested_split: str,

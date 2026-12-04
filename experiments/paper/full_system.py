@@ -5,8 +5,10 @@ Three components, each at its full or its baseline level:
 
     parser          full: the best distilled student on dev (the grid's dev
                     selection), unless --full-parser
-                    baseline: that student's own teacher, zero-shot, unless
-                    --baseline-parser
+                    baseline: LaSP's released GPT-4o programs (lasp_gpt4o, see
+                    import_lasp_parses.py), unless --baseline-parser; with
+                    lasp representation and executor that cell IS LaSP
+                    without its VLM step
     representation  full: extended (all new scene encoders)   baseline: lasp
     executor        full: the dev-selected sigmoid/softmax mapping if its
                     cross-validated dev accuracy beats all-sigmoid, else
@@ -54,6 +56,13 @@ MANIFEST = "cells.json"
 CAUSE_ORDER = ("no_program", "execution_error", "tie", "class", "conditions",
                "class_and_conditions", "unexplained")
 COMPONENTS = ("parser", "representation", "executor")
+#: The baseline parser: LaSP's own GPT-4o programs
+BASELINE_PARSER = "lasp_gpt4o"
+#: What LaSP reports for its parser (Mi et al., EMNLP 2025, Table 2: average
+#: per expression, GPT-4o API + one RTX 4090, without the VLM step). We cannot
+#: re-measure a parse we did not run, so the imported arm uses these.
+LASP_REPORTED = {"tokens": 1200, "time_s": 2.1,
+                 "source": "LaSP paper, Table 2 (GPT-4o API, RTX 4090)"}
 
 
 def _load(path: Path):
@@ -119,7 +128,9 @@ def resolve(full_parser=None, baseline_parser=None, full_executor=None) -> dict:
     if full_parser not in D.PARSER_ARMS:
         sys.exit(f"unknown parser arm {full_parser!r}")
     if not baseline_parser:
-        baseline_parser = D.teacher_arm(D.PARSER_ARMS[full_parser].teacher)
+        baseline_parser = BASELINE_PARSER
+    if baseline_parser not in D.PARSER_ARMS:
+        sys.exit(f"unknown parser arm {baseline_parser!r}")
     if full_executor in (None, "auto"):
         full_executor, notes["executor_choice"] = best_executor(full_parser)
     return {"parser": (full_parser, baseline_parser),
@@ -145,6 +156,10 @@ def build(full_parser=None, baseline_parser=None, full_executor=None,
     fp, bp = levels["parser"]
     fe = levels["executor"][0]
     missing: list[dict] = []
+    for p in (fp, bp):
+        if p in D.EXTERNAL_PARSERS and not (REPO_ROOT / D.parses_for(p)).exists():
+            missing.append({"key": f"parses:{p}", "path": D.parses_for(p),
+                            "command": D.EXTERNAL_PARSERS[p]})
     manifest = _load(ABLATION / MANIFEST) or {"cells": {}}
     cells = [D.Cell(p, r, e) for p in levels["parser"] for r in levels["representation"]
              for e in levels["executor"]]
@@ -265,6 +280,9 @@ def causes(cell: D.Cell, missing: list) -> dict:
 
 def cost(cell: D.Cell, missing: list) -> dict:
     """Mean tokens and time per query of one cell."""
+    if cell.parser in D.EXTERNAL_PARSERS:
+        return {"tokens": LASP_REPORTED["tokens"], "time_s": LASP_REPORTED["time_s"],
+                "cost_reported": LASP_REPORTED["source"]}
     out = {}
     parses = Path(D.parses_for(cell.parser))
     tok_path = RESULTS / "efficiency" / "tokens" / f"{parses.stem}.json"

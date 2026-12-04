@@ -98,3 +98,26 @@ def test_bold_and_flipped_rows():
     assert rows["Δ (pp)"][1] == "--" and rows["Δ (pp)"][2] == "+3.50"
     assert rows["C3 (%)"][1:] == ["0.7", "4.8"] and "C5 (%)" in rows
     assert P.CAUSE_NUMBER["class_and_conditions"] == "C6"
+
+
+def test_lasp_parses_row_is_measured_with_reported_cost(tmp_path, monkeypatch):
+    res = tmp_path / "artifacts" / "results"
+    monkeypatch.setattr(P, "RESULTS", res)
+    monkeypatch.setattr(P, "REPO_ROOT", tmp_path)
+    cells = []
+    for arm, acc in (("lasp_gpt4o", 66), ("student", 64)):
+        for rep, ex, a in (("extended", "thesis", acc), ("lasp", "lasp", acc - 1)):
+            cells.append({"cell": f"{arm}__{rep}__{ex}", "parser": arm,
+                          "representation": rep, "executor": ex,
+                          "accuracy_pp": float(a), "strata": strata(a)})
+    write(res / "ablation" / "test_tree_v1" / "ablation.json",
+          {"cells": cells, "ablations": [], "factorial": []})
+    assert P.main(["--out", str(tmp_path / "paper"), "--full-parser", "student",
+                   "--full-executor", "thesis"]) == 0
+    rows = json.loads((tmp_path / "paper" / "inputs.json").read_text())["tables"]["parser"]
+    lasp = rows[0]
+    assert lasp["arm"] == "lasp_gpt4o" and lasp["overall"] == 66.0
+    assert lasp["lasp_overall"] == 65.0 and lasp["cost_reported"]
+    tex = (tmp_path / "paper" / "tables.tex").read_text()
+    line = next(l for l in tex.splitlines() if l.startswith("GPT-4o (LaSP's parses)"))
+    assert r"\textbf{66.0}" in line and r"1200$^\ddagger$" in line

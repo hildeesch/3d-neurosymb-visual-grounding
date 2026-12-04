@@ -39,7 +39,7 @@ def test_lasp_corner_is_upstream_parse():
 def test_cells_reject_unknown_levels():
     with pytest.raises(ValueError):
         D.cells(["student"], ["extended"], ["optuna"])
-    assert len(D.cells(list(D.PARSERS), ["extended", "lasp"], ["thesis", "lasp"])) == 28
+    assert len(D.cells(list(D.PARSERS), ["extended", "lasp"], ["thesis", "lasp"])) == 32
 
 
 def test_teacher_parse_command():
@@ -57,12 +57,17 @@ def test_parser_arms_cover_every_teacher_student_pair():
     assert set(D.TEACHER_PARSERS) == {"teacher_qwen", "teacher_qwen_coder",
                                       "teacher_gpt4o"}
     # the default run is the whole local grid: 4 students + 2 local teachers
-    assert set(D.DEFAULT_PARSERS) == set(D.PARSERS) - {"teacher_gpt4o"}
-    # every arm is a tree-parser parse; none is a v4 file
-    assert all("_tree_v1" in p and "_v4" not in p for p in D.PARSERS.values())
+    assert set(D.DEFAULT_PARSERS) == set(D.PARSERS) - {"teacher_gpt4o", "lasp_gpt4o"}
+    # LaSP's released parses: imported, never generated, no grammar variant
+    assert "lasp_gpt4o" in D.EXTERNAL_PARSERS and "lasp_gpt4o" not in D.TEACHER_PARSERS
+    assert D.parses_for("lasp_gpt4o", True) == D.parses_for("lasp_gpt4o", False) == \
+        "data/parses/test/nr3d_test_lasp_gpt4o.jsonl"
+    # every generated arm is a tree-parser parse; none is a v4 file
+    ours = {n: p for n, p in D.PARSERS.items() if n not in D.EXTERNAL_PARSERS}
+    assert all("_tree_v1" in p and "_v4" not in p for p in ours.values())
     assert len(set(D.PARSERS.values())) == len(D.PARSERS)
     # the grammar ablation has its own files; GPT-4o has no grammar at all
-    free = {n: D.parses_for(n, constrained=False) for n in D.PARSERS}
+    free = {n: D.parses_for(n, constrained=False) for n in ours}
     assert all(p.endswith("_tree_v1_nogrammar_ext.jsonl") for p in free.values())
     assert not set(free.values()) & set(D.PARSERS.values()) - {D.PARSERS["teacher_gpt4o"]}
     assert D.PARSERS["teacher_gpt4o"] == free["teacher_gpt4o"]

@@ -132,8 +132,8 @@ def gather(args) -> tuple[dict, Inputs]:
     executors = "thesis lasp" + (" selected" if args.executor == "selected" else "")
     ablation = inp.get("ablation", ab_dir / "ablation.json",
                        "python -m experiments.ablation run --parsers "
-                       + " ".join(p for p in PARSER_ROWS if p != "teacher_gpt4o"
-                                  or args.own_gpt4o)
+                       + " ".join(["lasp_gpt4o"] + [p for p in PARSER_ROWS
+                                                    if p != "teacher_gpt4o" or args.own_gpt4o])
                        + f" --executors {executors}"
                        + (" --no-grammar" if args.no_grammar else ""))
     data = {"ablation": ablation, "tokens": {}, "time": {}}
@@ -201,6 +201,19 @@ def parser_table(data, args) -> list[dict]:
     rows = []
     for arm in PARSER_ROWS:
         if arm == "teacher_gpt4o" and not args.own_gpt4o:
+            # LaSP's released GPT-4o programs, scored in our setting when the
+            # ablation has them; otherwise LaSP's published row
+            measured = cell(data["ablation"], "lasp_gpt4o", "extended", args.executor)
+            if measured:
+                lasp = cell(data["ablation"], "lasp_gpt4o", "lasp", "lasp")
+                rows.append({"arm": "lasp_gpt4o", "label": "GPT-4o (LaSP's parses)",
+                             "kind": "zero-shot", **strata_pp(measured),
+                             "lasp_overall": strata_pp(lasp)["overall"] if lasp else None,
+                             "tokens": LASP_GPT4O["tokens"], "tokens_in": None,
+                             "tokens_out": None, "time_s": LASP_GPT4O["time_s"],
+                             "parse_s": None, "source": "this work",
+                             "cost_reported": LASP_GPT4O["source"]})
+                continue
             rows.append({"arm": arm, "label": LASP_GPT4O["label"], "kind": "zero-shot",
                          **{s: LASP_GPT4O[s] for s in STRATA},
                          "lasp_overall": LASP_GPT4O["overall"],
@@ -405,18 +418,24 @@ def ablation_rows_flipped(fs, tex=True) -> tuple[list[str], list[list[str]]]:
     rows = fs["ablation"]
     head = ["", *[full_system.ROW_SHORT[r["row"]] for r in rows]]
 
-    def line(label, values, digits=2, mode=None, signed=False):
-        marks = best_marks(values, mode, digits) if mode else [False] * len(values)
-        return [label, *[bold(fmt(v, digits, signed), m, tex) if v is not None else "--"
-                         for v, m in zip(values, marks)]]
+    reported = [bool(r.get("cost_reported")) for r in rows]
+    mark = ("$^\\ddagger$" if tex else " ‡")
+
+    def line(label, values, digits=2, mode=None, signed=False, cost=False):
+        # A cost LaSP reported (not measured here) is shown, marked, never bolded
+        compare = [None if cost and rep else v for v, rep in zip(values, reported)]
+        marks = best_marks(compare, mode, digits) if mode else [False] * len(values)
+        return [label, *[(bold(fmt(v, digits, signed), m, tex)
+                          + (mark if cost and rep else "")) if v is not None else "--"
+                         for v, m, rep in zip(values, marks, reported)]]
 
     body = [line("Accuracy (%)", [r.get("accuracy_pp") for r in rows], mode="max"),
             line("Δ (pp)", [(r.get("vs_full") or {}).get("full_minus_row_pp")
                             for r in rows], signed=True),
             ["p", *[p_fmt((r.get("vs_full") or {}).get("p_exact")) if r.get("vs_full")
                     else "--" for r in rows]],
-            line("Time (s)", [r.get("time_s") for r in rows], mode="min"),
-            line("Tokens", [r.get("tokens") for r in rows], digits=0, mode="min"),
+            line("Time (s)", [r.get("time_s") for r in rows], mode="min", cost=True),
+            line("Tokens", [r.get("tokens") for r in rows], digits=0, mode="min", cost=True),
             ["Failures (n)", *[str(r["n_failures"]) if r.get("n_failures") is not None
                                else "--" for r in rows]]]
     for c in full_system.cause_columns(fs):
@@ -440,12 +459,14 @@ def render_tex(t, args) -> str:
 
     # Table: parsers. Bold = best of our parsers (LaSP's reference row excluded)
     ours = [r for r in t["parser"] if r["source"] == "this work"]
+    timed = [r if not r.get("cost_reported") else {**r, "tokens": None, "time_s": None}
+             for r in ours]
     marks = {k: best_marks([r[k] for r in ours], digits=1) for k in STRATA}
-    marks["tokens"] = best_marks([r["tokens"] for r in ours], "min", 0)
-    marks["time_s"] = best_marks([r["time_s"] for r in ours], "min")
+    marks["tokens"] = best_marks([r["tokens"] for r in timed], "min", 0)
+    marks["time_s"] = best_marks([r["time_s"] for r in timed], "min")
     L += [r"\begin{table}[t]", r"\centering",
           r"\caption{Visual grounding accuracy (\%) on Nr3D test per semantic parser, "
-          r"with tokens and grounding time per query. Best of our parsers in bold.}",
+          r"with tokens and grounding time per query. Best in bold.}",
           r"\label{table:parser}",
           r"\resizebox{\columnwidth}{!}{%", r"\begin{tabular}{lrrrrrrr}", r"\toprule",
           r"Parser & Overall & Easy & Hard & VD & VI & Tokens & Time (s) \\", r"\midrule"]
@@ -458,15 +479,19 @@ def render_tex(t, args) -> str:
                 "–" if r["tokens"] is None else f"{r['tokens']:.0f}", fmt(r["time_s"])]
             label = tex_escape(r["label"]) + "$^\\dagger$"
         else:
+            dag = "$^\\ddagger$" if r.get("cost_reported") else ""
             cells = [bold(fmt(r[k], 1), marks[k][j]) for k in STRATA] + [
-                bold("–" if r["tokens"] is None else f"{r['tokens']:.0f}", marks["tokens"][j]),
-                bold(fmt(r["time_s"]), marks["time_s"][j])]
+                bold("–" if r["tokens"] is None else f"{r['tokens']:.0f}",
+                     marks["tokens"][j]) + dag,
+                bold(fmt(r["time_s"]), marks["time_s"][j]) + dag]
             label = tex_escape(r["label"])
             j += 1
         L.append(" & ".join([label, *cells]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}}",
           r"\\[2pt]{\footnotesize $^\dagger$Reported by LaSP~\cite{lasp} (GT labels, "
-          r"without VLM); its own representation and executor.}", r"\end{table}", ""]
+          r"without VLM); its own representation and executor. $^\ddagger$LaSP's "
+          r"programs scored in our system; tokens and time as reported by "
+          r"LaSP~\cite{lasp} (GPT-4o API, RTX 4090).}", r"\end{table}", ""]
 
     # Table: executor
     ex = t["executor"]
@@ -507,7 +532,12 @@ def render_tex(t, args) -> str:
     if fs.get("configurations"):
         L += [r"\begin{table*}[t]", r"\centering",
               r"\caption{Every combination of the three interventions on Nr3D test "
-              r"(P = parser, R = scene encoders, E = executor). $\Delta$ = row $-$ "
+              r"(P = parser, R = scene encoders, E = executor). Baseline: "
+              + tex_escape(fs["labels"]["parser"]["baseline"])
+              + (r" with LaSP's encoders and executor, i.e.\ LaSP without its VLM step. "
+                 if fs["levels"]["parser"]["baseline"] == "lasp_gpt4o"
+                 else r" with LaSP's encoders and executor. ")
+              + r"$\Delta$ = row $-$ "
               r"baseline (pp), exact McNemar. Interaction = $\Delta$ minus the sum of "
               r"the $\Delta$s of its interventions added alone (positive: they gain "
               r"more together); exact sign-flip, Holm-corrected. Best in bold.}",
@@ -529,7 +559,8 @@ def render_tex(t, args) -> str:
               r"one intervention to its baseline level (P = parser, R = scene encoders, "
               r"E = executor). $\Delta$ = full system $-$ column (pp), exact McNemar. "
               r"C1--C6: share of that column's failures per cause, numbered as in "
-              r"Table~\ref{table:failures}. Best in bold.}",
+              r"Table~\ref{table:failures}. Best in bold. $^\ddagger$As reported by "
+              r"LaSP~\cite{lasp} for its GPT-4o parser (GPT-4o API, RTX 4090).}",
               r"\label{table:full_ablation}", r"\small",
               r"\begin{tabular}{@{}l" + "r" * (len(head) - 1) + r"@{}}", r"\toprule",
               " & ".join(head) + r" \\", r"\midrule"]

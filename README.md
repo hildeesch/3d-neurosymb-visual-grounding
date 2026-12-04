@@ -359,6 +359,12 @@ python -m experiments.efficiency.grounding_time --arm <student arm>   # each stu
 python -m experiments.efficiency.grounding_time --arm teacher_qwen --note "<server cmd>"
 python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note "<server cmd>"
 
+# 3b LaSP's released GPT-4o programs (data/symbolic_exp/nr3d.jsonl of LaSP's
+#   repository, under data/raw/symbolic_exp/) as the lasp_gpt4o parser arm:
+#   with LaSP's encoders and executor this is LaSP without its VLM step
+python -m experiments.parser_adaptation.import_lasp_parses
+python -m experiments.ablation run --parsers lasp_gpt4o
+
 # 4 [train] dev parses of the full-system parser (FULL = best student on dev;
 #   python -m experiments.paper.full_system prints which one it is)
 python -m experiments.parser_adaptation.checkpoint_parses --arm FULL
@@ -403,7 +409,7 @@ per-relation mapping; `--norm_overrides` passes one to both evaluators.
 
 The full-system study (`experiments/paper/full_system.py`) crosses the three
 interventions at their full and baseline levels: parser (the best distilled
-student on dev vs its own teacher, zero-shot), representation (extended vs
+student on dev vs LaSP's released GPT-4o programs), representation (extended vs
 LaSP's) and executor (the dev-chosen mapping, or all-sigmoid when the mapping
 does not beat it in cross-validation, vs LaSP's softmax). The 2^3 cells come
 from the ablation tool; the study reports the interactions (main effects and
