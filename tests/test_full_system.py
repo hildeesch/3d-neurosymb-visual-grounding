@@ -35,7 +35,7 @@ def setup(tmp_path, monkeypatch, *, executor="thesis"):
                                     "dump": str(dump.relative_to(tmp_path)),
                                     "scores": {"overall": {"correct": int(hits.sum()),
                                                            "total": 200}}}
-    write(res / "ablation" / "test_tree_v1" / "manifest.json",
+    write(res / "ablation" / "test_tree_v1" / F.MANIFEST,
           {"population": keys, "cells": cells})
     return res
 
@@ -107,3 +107,8 @@ def test_defaults_pick_best_dev_student_and_executor(tmp_path, monkeypatch):
           {"cross_validation": {"selected_pp": 63.0, "all_sigmoid_pp": 63.5},
            "selected": {"softmax": []}})
     assert F.resolve()["executor"][0] == "thesis"
+
+
+def test_reads_the_ablation_tools_manifest():
+    from experiments.ablation import cli
+    assert F.MANIFEST == cli.MANIFEST

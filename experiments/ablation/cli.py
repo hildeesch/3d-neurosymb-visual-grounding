@@ -194,6 +194,11 @@ def score_cell(cell: D.Cell, parses: Path, split: str, totals: str,
     print(f"  {cell.name:<40} ({tree} tree)", flush=True)
     output = run_in_tree(tree, "src.eval.eval_nr3d", args)
     scores = parse_scores(output)
+    if scores.get("overall", (1, 1))[0] == 0:
+        # Every row failed: almost always an execution error the evaluator
+        # skipped (e.g. features on another device), not a real result
+        sys.exit(f"cell {cell.name} scored 0 correct; its evaluator output:\n"
+                 + "\n".join(output.splitlines()[-15:]))
     if not scores or not dump.exists():
         sys.exit(f"cell {cell.name} produced no scores; rerun its command by hand:\n"
                  f"  (cd {tree_dir(tree)} && python -m src.eval.eval_nr3d "

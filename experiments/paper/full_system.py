@@ -49,6 +49,8 @@ from grounding.paths import REPO_ROOT, RESULTS
 
 OUT = RESULTS / "paper"
 ABLATION = RESULTS / "ablation" / "test_tree_v1"
+#: The ablation tool's record of scored cells (experiments/ablation/cli.py MANIFEST)
+MANIFEST = "cells.json"
 CAUSE_ORDER = ("no_program", "execution_error", "tie", "class", "conditions",
                "class_and_conditions", "unexplained")
 COMPONENTS = ("parser", "representation", "executor")
@@ -143,7 +145,7 @@ def build(full_parser=None, baseline_parser=None, full_executor=None,
     fp, bp = levels["parser"]
     fe = levels["executor"][0]
     missing: list[dict] = []
-    manifest = _load(ABLATION / "manifest.json") or {"cells": {}}
+    manifest = _load(ABLATION / MANIFEST) or {"cells": {}}
     cells = [D.Cell(p, r, e) for p in levels["parser"] for r in levels["representation"]
              for e in levels["executor"]]
     absent = [c for c in cells if c.name not in manifest["cells"]]

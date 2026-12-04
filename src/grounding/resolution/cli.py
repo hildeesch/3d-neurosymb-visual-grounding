@@ -71,6 +71,7 @@ def eval_nr3d(args):
         count_result(result, "total", _h, _v)
 
 
+    skipped = 0
     for line in tqdm(open(getattr(args, "parses", None)
                           or CORPORA / "nr3d.jsonl")):
         data = json.loads(line)
@@ -84,7 +85,11 @@ def eval_nr3d(args):
         target_obj_id = data["target_id"]
         dataset_idx = _row_key(data)
         sentence = data.get("sentence", data.get("utterance", ""))
-        features_this_scene = all_features[scan_id]
+        # The tensor is loaded on the CPU; put the scene's features where the
+        # resolver works (its DEVICE), or GPU indices into CPU features raise
+        # and every row is skipped
+        features_this_scene = {k: (v.to(DEVICE) if torch.is_tensor(v) else v)
+                               for k, v in all_features[scan_id].items()}
         scan_data = dataset.scans[scan_id]
         is_hard, is_view_dependent = _split_flags(dataset_idx)
         # Preserve target-label validation when a row omits its label.
@@ -94,8 +99,13 @@ def eval_nr3d(args):
         valid_ids = torch.arange(len(all_locations)).to(DEVICE)
         try:
             final_concept = parse(scan_id, json_obj, features_this_scene, valid_ids, config=config)
-        except (NotImplementedError, ValueError, RuntimeError):
+        except (NotImplementedError, ValueError, RuntimeError) as e:
+            skipped += 1
+            if skipped <= 3:
+                print(f"skipped row {dataset_idx}: {type(e).__name__}: {e}")
             continue
+        # Scoring below indexes CPU-side boxes, as before
+        final_concept = final_concept.cpu()
 
         max_bbox = torch.argmax(final_concept).item()
         top_k_ids = torch.topk(final_concept, min(top_k, len(final_concept))).indices
@@ -156,6 +166,8 @@ def eval_nr3d(args):
                 count_result(result, "correct", is_hard, is_view_dependent)
     if _dump is not None:
         _dump.close()
+    if skipped:
+        print(f"execution errors: {skipped} rows skipped (counted as misses)")
     for k, v in result.items():
         if v["total"]:
             print(k, v["correct"], v["total"], v["correct"] / v["total"])
