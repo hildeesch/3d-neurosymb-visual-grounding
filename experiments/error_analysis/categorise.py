@@ -45,7 +45,7 @@ from grounding.resolution import engine, tracing
 from grounding.representation.encoders.ordinal import membership
 from grounding.representation import build as category_build
 from grounding.representation.label_map import current_column, map_labels
-from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
+from grounding.resolution.config import DEFAULT_RESOLVER
 from grounding.resolution.failure_analysis import (
     CATEGORIES, EVIDENCE_CATEGORIES, attribute, attribute_unscored,
     cause_table, classify, colour_words, dropped_tree_cues)
@@ -53,7 +53,6 @@ from grounding.resolution.ranking import predicted_index
 from grounding.resolution.resolver import program_ranked
 from grounding.resolution.stage2 import (_EXEC_ERRORS, bind_multiplicity,
                                          guard_split, load_tree, row_key)
-from grounding.representation.features import get_all_colors
 
 OUT = "artifacts/results/error_analysis"
 
@@ -141,7 +140,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parses", required=True)
-    parser.add_argument("--tree", default="extended")
+    parser.add_argument("--representation", "--tree", dest="representation",
+                        default="extended", choices=["extended", "lasp", "baseline"],
+                        help="extended (default) or lasp (LaSP's encoders and table; "
+                             "'baseline' is accepted as an alias)")
+    parser.add_argument("--executor", default="thesis",
+                        choices=["thesis", "lasp", "selected"],
+                        help="thesis = all z-sigmoid; lasp = LaSP's softmax; selected = "
+                             "the dev-chosen per-relation mapping (selection.json)")
+    parser.add_argument("--out-name", default=None,
+                        help="report folder name (default: the parses stem, plus "
+                             "__<representation>__<executor> unless extended/thesis)")
     parser.add_argument("--out", default=OUT)
     parser.add_argument("--top", type=int, default=15,
                         help="entries per frequency list in the report")
@@ -155,14 +164,17 @@ def main() -> int:
     args = parser.parse_args()
     guard_split(args.parses, args.confirm_on_test)
 
-    tree = load_tree(args.tree)
-    overrides = load_norm_overrides(args.norm_overrides)
-    if overrides:
-        config = DEFAULT_RESOLVER.updated(norm_overrides=overrides)
-        tree = engine.tree(config, args.tree)
-        print(f"norm overrides: {dict(overrides)}")
+    from experiments.paper.cells import cell_tree, wanted_concepts
+    representation = "lasp" if args.representation == "baseline" else args.representation
+    executor = args.executor
+    if args.norm_overrides:                # legacy flag: a mapping = the selected level
+        executor = "selected"
+    load_tree("extended" if representation == "extended" else "baseline")
+    tree = cell_tree(representation, executor, args.norm_overrides)
+    print(f"cell: representation={representation}, executor={executor}")
     rows = load_all_rows(args.parses)
-    scenes = engine.Scenes()
+    scenes = engine.Scenes(representation="extended" if representation == "extended"
+                           else "baseline")
     by_scan = defaultdict(list)
     for row in rows:
         by_scan[row["scan_id"]].append(row)
@@ -180,17 +192,15 @@ def main() -> int:
         labels = map_labels(raw_labels)
         obj_ids = [int(i) for i in scene["obj_ids"]]
         programs = [r["json_obj"] for r in group if r.get("json_obj")]
-        wanted = set()
-        for program in programs:
-            wanted |= set(tree.get_all_relations(program))
-            wanted |= set(tree.get_all_categories(program))
-            wanted |= {f"color:{c}" for c in get_all_colors(program)}
+        wanted = wanted_concepts(tree, representation, programs)
         if args.oracle_head:
             # The oracle head is the target's label; anchors keep their categories
             wanted |= {labels[obj_ids.index(int(r["target_id"]))] for r in group
                        if r.get("json_obj") and int(r["target_id"]) in obj_ids}
-        concepts = (tree.get_all_features(scan_id, sorted(wanted), scenes, "gt")
-                    if programs else {})
+        with engine.inside_tree("extended" if representation == "extended"
+                                else "baseline"):
+            concepts = (tree.get_all_features(scan_id, sorted(wanted), scenes, "gt")
+                        if programs else {})
         valid = torch.arange(len(scene["pred_locs"])).to(tree.device)
 
         for row in group:
@@ -245,13 +255,20 @@ def main() -> int:
             rec["attribution"] = attribute(
                 target=target, pred=pred, labels=labels, score=score, top=top,
                 color_mode=DEFAULT_RESOLVER.color_mode)
+            if score is not None and not rec["attribution"].get("rebuilt_ok", True) \
+                    and representation == "lasp":
+                stats["lasp_rebuild_mismatch"] += 1
             records.append(rec)
         scenes.drop(scan_id)
         if n % 50 == 0:
             print(f"  [{n}/{len(by_scan)}] scans", flush=True)
 
     report = summarise(records, stats, args)
-    out_dir = REPO_ROOT / args.out / Path(args.parses).stem
+    report["cell"] = {"representation": representation, "executor": executor}
+    name = args.out_name or (Path(args.parses).stem if (representation, executor)
+                             == ("extended", "thesis")
+                             else f"{Path(args.parses).stem}__{representation}__{executor}")
+    out_dir = REPO_ROOT / args.out / name
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     write_failures(out_dir / "failures.csv", records)
@@ -263,7 +280,7 @@ def main() -> int:
 def summarise(records, stats, args):
     n = len(records)
     fails = [r for r in records if not r["correct"]]
-    report = {"parses": args.parses, "tree": args.tree,
+    report = {"parses": args.parses, "tree": args.representation,
               "category_labels": current_column(),
               "category_logit_scale": category_build.CATEGORY_LOGIT_SCALE,
               "category_norm": category_build.CATEGORY_NORM,

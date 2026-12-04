@@ -23,8 +23,13 @@ are not in the sample. CUDA work is synchronised before every reading.
         --note "llama-server -ngl 99 --n-cpu-moe 16 -c 16384 -np 8"
     # GPT-4o (OPENAI_API_KEY; always without the grammar)
     python -m experiments.efficiency.grounding_time --arm teacher_gpt4o
+    # grounding only, for an ablation cell, on the arm's stored parses of the
+    # same sample (no model, no server): features + execution under that cell
+    python -m experiments.efficiency.grounding_time --arm student \
+        --representation lasp --executor lasp --grounding-only
 
-Writes artifacts/results/efficiency/time/<arm>[_nogrammar].json: every query's
+Writes artifacts/results/efficiency/time/<arm>[_nogrammar][__<rep>__<exec>]
+[_grounding].json: every query's
 stage times and tokens, the mean/median/sd/p90 per stage, and the machine.
 Compare arms only across runs on the same machine and llama-server settings.
 """
@@ -236,15 +241,22 @@ def parser_for(args) -> Parser:
 # --- grounding ---------------------------------------------------------------------
 
 class Grounder:
-    """Features and execution of one program, on a scene already in memory."""
+    """Features and execution of one program, on a scene already in memory.
 
-    def __init__(self, config=None):
+    One ablation cell: ``representation`` extended or lasp, ``executor``
+    thesis, lasp or selected (experiments/paper/cells.py builds it the way the
+    ablation scores it).
+    """
+
+    def __init__(self, representation="extended", executor="thesis", selection=None):
+        from experiments.paper.cells import REPRESENTATIONS, cell_tree
         from grounding.resolution import engine
-        from grounding.resolution.config import DEFAULT_RESOLVER
-        engine.bind("extended")
+        self.representation = representation
+        self.tree_name = REPRESENTATIONS[representation]
+        engine.bind(self.tree_name)
         self.engine = engine
-        self.tree = engine.tree(config or DEFAULT_RESOLVER, "extended")
-        self.scenes = engine.Scenes()
+        self.tree = cell_tree(representation, executor, selection)
+        self.scenes = engine.Scenes(representation=self.tree_name)
 
     def preload(self, scan_ids):
         for s in sorted(set(scan_ids)):
@@ -252,14 +264,15 @@ class Grounder:
 
     def __call__(self, scan_id, program, target_id):
         import torch
-        from experiments.executor.runner import concept_names
+        from experiments.paper.cells import wanted_concepts
         from grounding.resolution.ranking import predicted_index
 
         scene = self.scenes.load(scan_id)
+        names = sorted(wanted_concepts(self.tree, self.representation, [program]))
         _sync()
         t0 = time.perf_counter()
-        concepts = self.tree.get_all_features(
-            scan_id, sorted(concept_names(self.tree, [program])), self.scenes, "gt")
+        with self.engine.inside_tree(self.tree_name):
+            concepts = self.tree.get_all_features(scan_id, names, self.scenes, "gt")
         _sync()
         t1 = time.perf_counter()
         valid = torch.arange(len(scene["pred_locs"])).to(self.tree.device)
@@ -269,6 +282,44 @@ class Grounder:
         t2 = time.perf_counter()
         ids = [int(i) for i in scene["obj_ids"]]
         return t1 - t0, t2 - t1, ids[pred] == int(target_id)
+
+
+class StoredParser(Parser):
+    """--grounding-only: the arm's stored test parse of each row, untimed."""
+
+    def __init__(self, parses_path):
+        self.programs = {}
+        for line in open(parses_path):
+            if line.strip():
+                r = json.loads(line)
+                self.programs[int(r["row_idx"])] = r.get("json_obj")
+        self.name = f"stored:{Path(parses_path).name}"
+
+
+def ground_stored(row, programs: dict, grounder) -> dict:
+    """Grounding only: features + execution of the row's stored program."""
+    program = programs.get(int(row["row_idx"]))
+    rec = {"row_idx": row["row_idx"], "scan_id": row["scan_id"], "parse_s": None,
+           "prompt_tokens": None, "completion_tokens": None, "tokens": None,
+           "outcome": "ok" if program else "no_program",
+           "features_s": None, "execute_s": None, "correct": None}
+    if program is not None:
+        try:
+            feat, ex, ok = grounder(row["scan_id"], program, row["target_id"])
+            rec.update(features_s=feat, execute_s=ex, correct=ok)
+        except Exception as e:
+            rec["error"] = f"{type(e).__name__}: {e}"
+    rec["grounding_s"] = (rec["features_s"] or 0.0) + (rec["execute_s"] or 0.0)
+    rec["total_s"] = rec["grounding_s"]
+    return rec
+
+
+def output_tag(arm: str, representation: str, executor: str, no_grammar: bool,
+               grounding_only: bool) -> str:
+    tag = arm + ("_nogrammar" if no_grammar and arm != "teacher_gpt4o" else "")
+    if (representation, executor) != ("extended", "thesis"):
+        tag += f"__{representation}__{executor}"
+    return tag + ("_grounding" if grounding_only else "")
 
 
 def time_query(row, parser: Parser, grounder) -> dict:
@@ -312,44 +363,60 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="auto")
     ap.add_argument("--dtype", default="auto")
     ap.add_argument("--quantize", default="none", choices=["none", "8bit", "4bit"])
-    ap.add_argument("--norm-overrides", default=None,
-                    help="per-relation normalisation for execution (e.g. "
+    ap.add_argument("--representation", choices=["extended", "lasp"], default="extended")
+    ap.add_argument("--executor", choices=["thesis", "lasp", "selected"], default="thesis",
+                    help="selected = the dev-chosen mapping (selection.json)")
+    ap.add_argument("--selection", default=None,
+                    help="with --executor selected: the mapping file (default "
                          "artifacts/results/executor/selection.json)")
+    ap.add_argument("--grounding-only", action="store_true",
+                    help="time features + execution only, on the arm's stored test "
+                         "parses of the same sample (no model, no server); the "
+                         "parse time comes from the arm's full timing run")
     ap.add_argument("--note", default=None,
                     help="free text recorded with the machine, e.g. the "
                          "llama-server command line")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args(argv)
 
-    from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
-
     rows = load_test_rows(args.rows if args.rows.is_absolute() else REPO_ROOT / args.rows)
     sample, warm = draw(rows, args.n, args.warmup, args.seed)
-    parser = parser_for(args)
-    grounder = Grounder(DEFAULT_RESOLVER.updated(
-        norm_overrides=load_norm_overrides(args.norm_overrides)))
+    if args.grounding_only:
+        from experiments.ablation import design as D
+        parses = REPO_ROOT / D.parses_for(args.arm, not args.no_grammar)
+        if not parses.exists():
+            sys.exit(f"no stored parses for {args.arm}: {parses}")
+        parser = StoredParser(parses)
+        step = lambda row: ground_stored(row, parser.programs, grounder)  # noqa: E731
+    else:
+        parser = parser_for(args)
+        step = lambda row: time_query(row, parser, grounder)  # noqa: E731
+    grounder = Grounder(args.representation, args.executor, args.selection)
     print(f"loading {len({r['scan_id'] for r in sample + warm})} scenes (not timed) ...")
     grounder.preload(r["scan_id"] for r in sample + warm)
     for row in warm:
-        time_query(row, parser, grounder)
+        step(row)
     records = []
     for i, row in enumerate(sample, 1):
-        records.append(time_query(row, parser, grounder))
+        records.append(step(row))
         if i % 25 == 0:
             done = summarise(records)
-            print(f"  [{i}/{len(sample)}] mean total {done['total_s']['mean']:.3f}s "
-                  f"(parse {done['parse_s']['mean']:.3f}s)", flush=True)
+            print(f"  [{i}/{len(sample)}] mean total {done['total_s']['mean']:.3f}s",
+                  flush=True)
     report = {
         "producer": "experiments/efficiency/grounding_time.py",
         "command": " ".join(sys.argv), "arm": args.arm, "parser": parser.name,
         "grammar": not args.no_grammar and args.arm != "teacher_gpt4o",
+        "cell": {"representation": args.representation, "executor": args.executor},
+        "grounding_only": args.grounding_only,
         "sample": {"rows": str(args.rows), "n": len(sample), "seed": args.seed,
                    "warmup": args.warmup},
         "machine": machine(args.note, parser.server_props),
         "summary": summarise(records), "queries": records,
         "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    tag = args.arm + ("_nogrammar" if args.no_grammar and args.arm != "teacher_gpt4o" else "")
+    tag = output_tag(args.arm, args.representation, args.executor, args.no_grammar,
+                     args.grounding_only)
     out = args.out or OUT / f"{tag}.json"
     out = out if out.is_absolute() else REPO_ROOT / out
     out.parent.mkdir(parents=True, exist_ok=True)

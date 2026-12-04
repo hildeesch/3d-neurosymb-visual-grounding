@@ -12,8 +12,8 @@ is both the table builder and the to-do list. Nothing here scores anything.
                full system with each parser arm, the arm under LaSP's
                representation and executor, tokens per query and grounding
                time per query; GPT-4o is LaSP's own row (Mi et al., EMNLP 2025)
-    encoders   the scene-encoder leave-one-out, plus the whole LaSP
-               representation from the ablation
+    encoders   on dev: the baseline with every encoder intervention off,
+               each intervention added alone, and all on
     executor   LaSP softmax, all z-softmax, all z-sigmoid and the best
                per-relation mix: dev, dev cross-validated, test
     ablation   single-factor ablations of the full system and the factorial
@@ -28,6 +28,7 @@ import argparse
 import json
 from pathlib import Path
 
+from experiments.paper import full_system
 from grounding.paths import REPO_ROOT, RESULTS
 
 OUT = RESULTS / "paper"
@@ -126,11 +127,13 @@ def gather(args) -> tuple[dict, Inputs]:
             f"python -m experiments.efficiency.grounding_time --arm {arm}"
             + (" --no-grammar" if args.no_grammar else "")
             + ("  # llama-server serving this teacher" if arm.startswith("teacher_q") else ""))
-    full = Path(D.parses_for("student", not args.no_grammar))
-    dev = Path("data/parses/dev/nr3d_dev_student_tree_v1_ext.jsonl")
+    # Everything below is about the full system's parser (chosen on dev)
+    fp = args.full_parser
+    full = Path(D.parses_for(fp, not args.no_grammar))
+    dev = Path(f"data/parses/dev/nr3d_dev_{fp}_tree_v1_ext.jsonl")
     data["dev_parses"] = inp.get(
         "dev_parses", REPO_ROOT / (str(dev) + ".meta.json"),
-        "python -m experiments.parser_adaptation.checkpoint_parses --arm student")
+        f"python -m experiments.parser_adaptation.checkpoint_parses --arm {fp}")
     data["search"] = inp.get(
         "executor_search", RESULTS / "executor" / f"search_{dev.stem}.json",
         f"python -m experiments.executor.mapping_search search --parses {dev}")
@@ -141,13 +144,13 @@ def gather(args) -> tuple[dict, Inputs]:
     overrides = (" --norm-overrides artifacts/results/executor/selection.json"
                  if args.executor == "selected" else "")
     data["encoders"] = inp.get(
-        "encoder_ablation", RESULTS / "representation" / "encoder_ablation" / f"{full.stem}.json",
-        f"python -m experiments.representation.encoder_ablation --confirm-on-test "
-        f"--parses {full}{overrides}")
+        "encoder_ablation", RESULTS / "representation" / "encoder_ablation" / f"{dev.stem}.json",
+        f"python -m experiments.representation.encoder_ablation --parses {dev}{overrides}")
+    name = full.stem if args.executor == "thesis" else f"{full.stem}__extended__{args.executor}"
     data["failures"] = inp.get(
-        "failures", RESULTS / "error_analysis" / full.stem / "report.json",
+        "failures", RESULTS / "error_analysis" / name / "report.json",
         f"python -m experiments.error_analysis.categorise --confirm-on-test "
-        f"--oracle-head --parses {full}{overrides}")
+        f"--oracle-head --parses {full} --executor {args.executor}")
     return data, inp
 
 
@@ -201,26 +204,16 @@ def parser_table(data, args) -> list[dict]:
 
 
 def encoder_table(data, args) -> list[dict]:
+    """Dev: the baseline (all interventions off), each added alone, all on."""
     rows = []
     enc = data.get("encoders")
     if enc:
         for arm, e in enc["arms"].items():
-            c = e.get("full_minus_arm") or {}
+            c = e.get("delta") or {}
             rows.append({"arm": arm, "label": e["label"],
                          "accuracy": e["accuracy"]["overall"]["accuracy_pp"],
                          "delta": c.get("estimate_pp"), "ci": c.get("ci95_pp"),
                          "p": c.get("p_holm", c.get("p_exact"))})
-    ab = data.get("ablation")
-    if ab:
-        a = next((x for x in ab.get("ablations", [])
-                  if x["swapped"] == ["representation"]), None)
-        if a:
-            rows.append({"arm": "lasp_representation",
-                         "label": "all of the above -> LaSP representation (ablation)",
-                         "accuracy": next(c["accuracy_pp"] for c in ab["cells"]
-                                          if c["cell"] == a["cell"]),
-                         "delta": a["delta_full_minus_ablated_pp"], "ci": a["ci95_pp"],
-                         "p": a["p_exact"]})
     return rows
 
 
@@ -304,8 +297,8 @@ def render_md(t, inp, args) -> str:
           "and executor, so compare it with the 'LaSP rep.+exec.' column; its time "
           "and tokens were measured by LaSP on an RTX 4090 with the API, ours on "
           "this machine.", ""]
-    L += ["## Scene encoders (leave one out of the full system)", ""]
-    L += md_table(["Arm", "Accuracy", "Δ full − arm (pp)", "95% CI", "p (Holm)"],
+    L += ["## Scene encoders (dev: each intervention added to the baseline)", ""]
+    L += md_table(["Arm", "Accuracy", "Δ vs baseline (pp)", "95% CI", "p (Holm)"],
                   [[r["label"], fmt(r["accuracy"]), fmt(r["delta"], signed=True),
                     "–" if not r["ci"] else f"[{r['ci'][0]:+.2f}, {r['ci'][1]:+.2f}]",
                     p_fmt(r["p"])] for r in t["encoders"]])
@@ -319,16 +312,31 @@ def render_md(t, inp, args) -> str:
     if t.get("selected_softmax") is not None:
         L += ["", f"Best mix (dev): softmax on {', '.join(t['selected_softmax']) or 'none'}; "
               "sigmoid on every other relation."]
-    L += ["", "## Ablations of the full system", ""]
-    L += md_table(["Ablated", "Δ full − ablated (pp)", "95% CI", "wins", "losses", "p"],
-                  [[r["label"], fmt(r["delta"], signed=True),
-                    f"[{r['ci'][0]:+.2f}, {r['ci'][1]:+.2f}]", str(r["wins"]),
-                    str(r["losses"]), p_fmt(r["p"])] for r in t["ablation"]])
-    L += ["", "## Factorial effects", ""]
-    L += md_table(["Family", "Design", "Effect", "Estimate (pp)", "95% CI", "p", "p (Holm)"],
-                  [[r["family"], r["design"], r["effect"], fmt(r["estimate"], signed=True),
-                    f"[{r['ci'][0]:+.2f}, {r['ci'][1]:+.2f}]", p_fmt(r["p"]),
-                    p_fmt(r["p_holm"])] for r in t["effects"]])
+    fs = t.get("full_system") or {}
+    if fs:
+        lv = fs["levels"]
+        L += ["", "## Full system: ablation (test)", "",
+              f"Full system: {fs['labels']['parser']['full']}, extended representation, "
+              f"{lv['executor']['full']} executor. Baseline: "
+              f"{fs['labels']['parser']['baseline']}, LaSP representation, LaSP executor. "
+              "Cause columns: % of that row's failures (as in the failure table); "
+              "time = parse + grounding per query.", ""]
+        cols = full_system.cause_columns(fs)
+        L += md_table(["System", *STRATA_HEAD, "Δ full − row", "p", "Time (s)", "Tokens",
+                       *[full_system.CAUSE_SHORT[c] + " %" for c in cols]],
+                      [[full_system.ROW_LABELS[r["row"]],
+                        *[fmt((r.get("strata") or {}).get(k)) for k in STRATA],
+                        fmt((r.get("vs_full") or {}).get("full_minus_row_pp"), signed=True),
+                        p_fmt((r.get("vs_full") or {}).get("p_exact")),
+                        fmt(r.get("time_s")), fmt(r.get("tokens"), 0),
+                        *[fmt((r.get("causes_pct_of_failures") or {}).get(c), 1)
+                          for c in cols]] for r in fs["ablation"]])
+        L += ["", "## Full system: interactions (test, 2^3 design)", ""]
+        L += md_table(["Effect", "Estimate (pp)", "95% CI", "p", "p (Holm)"],
+                      [[e["effect"], fmt(e["estimate_pp"], signed=True),
+                        f"[{e['ci95_pp'][0]:+.2f}, {e['ci95_pp'][1]:+.2f}]",
+                        p_fmt(e["p_exact"]), p_fmt(e.get("p_holm"))]
+                       for e in fs["interactions"]])
     L += ["", "## Causes of the full system's test failures", ""]
     f = t.get("failure_summary") or {}
     if f:
@@ -380,13 +388,61 @@ def render_tex(t, args) -> str:
                              fmt(r.get("test_overall"))]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
     L += [r"\begin{table}[t]", r"\centering",
-          r"\caption{Scene encoders: each intervention removed from the full system "
-          r"(Nr3D test).}", r"\label{table:encoders}", r"\begin{tabular}{lrrr}",
-          r"\toprule", r"Arm & Acc. & $\Delta$ (pp) & $p$ \\", r"\midrule"]
+          r"\caption{Scene-encoder interventions on Nr3D dev, each added alone to "
+          r"the baseline (all interventions off). $\Delta$ = row $-$ baseline, in "
+          r"percentage points; $p$: exact McNemar, Holm-corrected.}",
+          r"\label{table:encoders}", r"\small", r"\begin{tabular}{@{}lrrr@{}}",
+          r"\toprule", r"Representation & Acc. & $\Delta$ & $p$ \\", r"\midrule"]
     for r in t["encoders"]:
-        L.append(" & ".join([tex_escape(r["label"]), fmt(r["accuracy"]),
-                             fmt(r["delta"], signed=True), p_fmt(r["p"])]) + r" \\")
+        if r["arm"] == "all":
+            L.append(r"\midrule")
+        label = {"baseline": "Baseline", "all": "All interventions"}.get(
+            r["arm"], tex_escape(r["label"]))
+        L.append(" & ".join([label, fmt(r["accuracy"]), fmt(r["delta"], signed=True)
+                             if r["delta"] is not None else "--",
+                             p_fmt(r["p"]) if r["p"] is not None else "--"]) + r" \\")
+        if r["arm"] == "baseline":
+            L.append(r"\midrule")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+    fs = t.get("full_system") or {}
+    if fs and fs["ablation"]:
+        cols = full_system.cause_columns(fs)
+        L += [r"\begin{table*}[t]", r"\centering",
+              r"\caption{Ablation of the full system on Nr3D test: each row sets one "
+              r"component to its baseline level. $\Delta$ = full system $-$ row (pp); "
+              r"cause columns give the share of that row's failures per cause.}",
+              r"\label{table:full_ablation}", r"\small",
+              r"\begin{tabular}{@{}l" + "r" * (5 + len(cols)) + r"@{}}", r"\toprule",
+              " & ".join(["System", "Acc.", r"$\Delta$", "$p$", "Time (s)", "Tokens",
+                          *[full_system.CAUSE_SHORT[c] for c in cols]]) + r" \\",
+              r"\midrule"]
+        for r in fs["ablation"]:
+            if r["row"] == "baseline":
+                L.append(r"\midrule")
+            vs = r.get("vs_full") or {}
+            L.append(" & ".join([
+                full_system.ROW_LABELS[r["row"]], fmt(r.get("accuracy_pp")),
+                fmt(vs.get("full_minus_row_pp"), signed=True) if vs else "--",
+                p_fmt(vs.get("p_exact")) if vs else "--",
+                fmt(r.get("time_s")), fmt(r.get("tokens"), 0),
+                *[fmt((r.get("causes_pct_of_failures") or {}).get(c), 1) for c in cols]])
+                + r" \\")
+        L += [r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""]
+        names = {"parser": "P", "representation": "R", "executor": "E"}
+        L += [r"\begin{table}[t]", r"\centering",
+              r"\caption{Interactions of the three interventions on Nr3D test "
+              r"(P = parser, R = scene encoders, E = executor; 2$^3$ design, effects "
+              r"in pp; $p$ exact sign-flip, Holm over the interactions).}",
+              r"\label{table:interactions}", r"\small",
+              r"\begin{tabular}{@{}lrrr@{}}", r"\toprule",
+              r"Effect & Estimate & 95\% CI & $p$ \\", r"\midrule"]
+        for e in fs["interactions"]:
+            label = r" $\times$ ".join(names[f] for f in e["effect"].split(" x "))
+            p = e.get("p_holm", e["p_exact"])
+            L.append(" & ".join([label, fmt(e["estimate_pp"], signed=True),
+                                 f"[{e['ci95_pp'][0]:+.2f}, {e['ci95_pp'][1]:+.2f}]",
+                                 p_fmt(p)]) + r" \\")
+        L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
     f = t.get("failure_summary") or {}
     n_fail = f.get("n_failures")
     L += [r"\begin{table}[t]", r"\centering",
@@ -408,21 +464,33 @@ def render_tex(t, args) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--executor", choices=["thesis", "selected"], default="thesis",
-                    help="the full system's executor level in the ablation "
-                         "(selected = the dev-chosen per-relation mapping)")
+    ap.add_argument("--full-parser", default=None,
+                    help="default: the best distilled student on dev (grid selection)")
+    ap.add_argument("--baseline-parser", default=None,
+                    help="default: the full parser's own teacher, zero-shot")
+    ap.add_argument("--full-executor", choices=["auto", "thesis", "selected"],
+                    default="auto",
+                    help="auto: the dev-selected mapping if its cross-validated dev "
+                         "accuracy beats all-sigmoid, else all-sigmoid")
     ap.add_argument("--no-grammar", action="store_true")
     ap.add_argument("--own-gpt4o", action="store_true",
                     help="use our own teacher_gpt4o arm instead of LaSP's numbers")
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args(argv)
 
+    study, fs_missing = full_system.build(args.full_parser, args.baseline_parser,
+                                          args.full_executor)
+    args.full_parser = study["levels"]["parser"]["full"]
+    args.executor = study["levels"]["executor"]["full"]
     data, inp = gather(args)
+    for m in fs_missing:
+        inp.missing.setdefault(m["key"], {"path": m["path"], "command": m["command"]})
     singles, effects = ablation_rows(data)
     failures, failure_summary = failure_rows(data)
     tables = {"parser": parser_table(data, args), "encoders": encoder_table(data, args),
               "executor": executor_table(data), "ablation": singles, "effects": effects,
               "failures": failures, "failure_summary": failure_summary,
+              "full_system": study,
               "selected_softmax": (data.get("search") or {}).get("selected", {}).get("softmax")}
     out = args.out if args.out.is_absolute() else REPO_ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)

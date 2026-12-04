@@ -352,32 +352,35 @@ evaluation environment; both need the scene data):
 python -m experiments.efficiency.count_tokens --arms student student_coder \
     student_from_qwen_coder student_coder_from_qwen_coder teacher_qwen teacher_qwen_coder
 
-# 3 [train] grounding time per query on 200 seeded test expressions, batch 1:
-#   parse + this query's features + execution, scenes preloaded, models warm
-python -m experiments.efficiency.grounding_time --arm student        # and the 3 other students
-#   llama-server serving Qwen3-30B-A3B, then Qwen3-Coder-30B-A3B:
-python -m experiments.efficiency.grounding_time --arm teacher_qwen \
-    --note "llama-server -ngl 99 --n-cpu-moe 16 -c 16384 -np 8"
-python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note "..."
+# 3 [train] parse + grounding time per query on 200 seeded test expressions,
+#   batch 1, one run at a time, nothing else on the GPU
+python -m experiments.efficiency.grounding_time --arm <student arm>   # each student
+#   llama-server serving that teacher, in another terminal:
+python -m experiments.efficiency.grounding_time --arm teacher_qwen --note "<server cmd>"
+python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note "<server cmd>"
 
-# 4 [eval] executor: every sigmoid/softmax mapping on dev, three confirmed on test
-python -m experiments.parser_adaptation.checkpoint_parses --arm student
-python -m experiments.executor.mapping_search search
-python -m experiments.executor.mapping_search confirm --confirm-on-test
+# 4 [train] dev parses of the full-system parser (FULL = best student on dev;
+#   python -m experiments.paper.full_system prints which one it is)
+python -m experiments.parser_adaptation.checkpoint_parses --arm FULL
 
-# 5 [eval] parser x representation x executor ablation and interactions
-python -m experiments.ablation run      # add --executors thesis lasp selected to
-                                        # also score the dev-selected mapping
+# 5 [eval] executor: every sigmoid/softmax mapping on dev, then test
+python -m experiments.executor.mapping_search search \
+    --parses data/parses/dev/nr3d_dev_FULL_tree_v1_ext.jsonl
+python -m experiments.executor.mapping_search confirm --confirm-on-test \
+    --parses data/parses/test/nr3d_test_FULL_tree_v1_ext.jsonl
 
-# 6 [eval] scene encoders, one intervention left out at a time
-python -m experiments.representation.encoder_ablation --confirm-on-test
+# 6 [eval] scene encoders on dev: baseline (all interventions off), each added alone
+python -m experiments.representation.encoder_ablation \
+    --parses data/parses/dev/nr3d_dev_FULL_tree_v1_ext.jsonl
 
-# 7 [eval] one cause per failure of the full system
-python -m experiments.error_analysis.categorise --confirm-on-test --oracle-head \
-    --parses data/parses/test/nr3d_test_student_tree_v1_ext.jsonl
+# 7 full-system study: prints every missing input with its command -- the
+#   ablation cells of the 2^3 design (only if the full executor is the selected
+#   mapping), the per-cell failure causes (categorise --representation
+#   --executor) and grounding times (grounding_time --grounding-only)
+python -m experiments.paper.full_system
 
 # 8 the tables: artifacts/results/paper/{results.md,tables.tex,inputs.json}
-python -m experiments.paper.results                 # --executor selected if adopted
+python -m experiments.paper.results
 ```
 
 The GPT-4o row is LaSP's published one (Mi et al., EMNLP 2025: Table 1 with
@@ -397,6 +400,16 @@ those). It selects the best mapping (ties: fewest softmax relations) and
 reports a scene-grouped 5-fold cross-validated accuracy of that selection,
 which is the dev number to quote. `ResolverConfig.norm_overrides` carries a
 per-relation mapping; `--norm_overrides` passes one to both evaluators.
+
+The full-system study (`experiments/paper/full_system.py`) crosses the three
+interventions at their full and baseline levels: parser (the best distilled
+student on dev vs its own teacher, zero-shot), representation (extended vs
+LaSP's) and executor (the dev-chosen mapping, or all-sigmoid when the mapping
+does not beat it in cross-validation, vs LaSP's softmax). The 2^3 cells come
+from the ablation tool; the study reports the interactions (main effects and
+interactions, Holm over the interactions) and the ablation rows (full system,
+one component at baseline, baseline), each with accuracy, difference to the
+full system, the share of failures per cause, grounding time and tokens.
 
 The failure analysis gives every failure ONE cause from a plain comparison of
 the score terms (class, colour, each top-level condition) between the target

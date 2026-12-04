@@ -65,11 +65,14 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
     assert rows["student"]["overall"] == 64.0 and rows["student"]["lasp_overall"] == 61.0
     assert rows["student"]["tokens"] == 960.0 and rows["student"]["time_s"] == 0.41
     assert rows["teacher_qwen"]["overall"] == 65.0 and rows["teacher_qwen"]["tokens"] is None
-    enc = payload["tables"]["encoders"]
-    assert enc[-1]["arm"] == "lasp_representation" and enc[-1]["delta"] == 2.0
+    assert payload["tables"]["encoders"] == []         # its dev file is missing
+    assert "encoder_ablation" in payload["missing"]
     ex = {r["arm"]: r for r in payload["tables"]["executor"]}
     assert ex["selected"]["dev_cv"] == 63.2 and ex["lasp_raw_softmax"]["dev_cv"] is None
     tex = (tmp_path / "paper" / "tables.tex").read_text()
     assert r"\label{table:parser}" in tex and "65.7" in tex
     assert "ablation" not in payload["missing"]
     assert "Class evidence favours the chosen object & 36" in tex
+    fs = payload["tables"]["full_system"]
+    assert fs["levels"]["parser"]["full"] == "student"     # no dev selection: default
+    assert "full_system_cells" in payload["missing"]

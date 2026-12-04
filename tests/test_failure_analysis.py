@@ -118,9 +118,10 @@ def run_script(tmp_path, monkeypatch, *flags):
         get_all_categories=lambda p: {"chair", "table"},
         get_all_features=lambda *a: concepts)
     scene = {"inst_labels": labels, "obj_ids": obj_ids, "pred_locs": [0] * n}
+    from experiments.paper import cells
     monkeypatch.setattr(script, "load_tree", lambda _r: tree)
-    monkeypatch.setattr(script, "get_all_colors", lambda p: set())
-    monkeypatch.setattr(script.engine, "Scenes", lambda: SimpleNamespace(
+    monkeypatch.setattr(cells, "cell_tree", lambda *a, **k: tree)
+    monkeypatch.setattr(script.engine, "Scenes", lambda **_k: SimpleNamespace(
         load=lambda s: scene, drop=lambda s: None))
 
     def row(i, program, target, sentence="the chair"):
@@ -140,7 +141,14 @@ def run_script(tmp_path, monkeypatch, *flags):
     monkeypatch.setattr(sys, "argv", ["categorise", "--parses", str(parses),
                                       "--out", str(tmp_path / "out"), *flags])
     assert script.main() == 0
-    return json.loads((tmp_path / "out" / "p" / "report.json").read_text())
+    name = "p"
+    if "--representation" in flags or "--executor" in flags:
+        f = list(flags)
+        rep = f[f.index("--representation") + 1] if "--representation" in f else "extended"
+        ex = f[f.index("--executor") + 1] if "--executor" in f else "thesis"
+        if (rep, ex) != ("extended", "thesis"):
+            name = f"p__{rep}__{ex}"
+    return json.loads((tmp_path / "out" / name / "report.json").read_text())
 
 
 def test_script_end_to_end(tmp_path, monkeypatch):
@@ -270,3 +278,10 @@ def test_script_reports_one_cause_per_failure(tmp_path, monkeypatch):
     assert by["class"] >= 1 and by["tie"] >= 1
     with open(tmp_path / "out" / "p" / "failures.csv", encoding="utf-8") as fh:
         assert all(row["cause"] for row in csv.DictReader(fh))
+
+
+def test_script_names_reports_per_cell(tmp_path, monkeypatch):
+    report = run_script(tmp_path, monkeypatch, "--representation", "lasp",
+                        "--executor", "lasp")
+    assert report["cell"] == {"representation": "lasp", "executor": "lasp"}
+    assert sum(r["n"] for r in report["attribution"]["table"]) == report["n_failures"]

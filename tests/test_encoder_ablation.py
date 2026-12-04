@@ -32,6 +32,23 @@ def test_category_setting_restores():
     assert (label_map.LABEL_COLUMN, build.CATEGORY_LOGIT_SCALE, build.CATEGORY_NORM) == before
 
 
+def test_arms_and_settings():
+    add = E.arms_for("add")
+    assert add["baseline"] == frozenset() and add["all"] == frozenset(E.INTERVENTIONS)
+    assert all(add[f"+{i}"] == {i} for i in E.INTERVENTIONS)
+    rem = E.arms_for("remove", only=["colour"])
+    assert set(rem) == {"full", "-colour"}
+    assert rem["-colour"] == frozenset(E.INTERVENTIONS) - {"colour"}
+    assert E.category_kwargs(frozenset()) == {"labels": "raw", "logit_scale": 100.0,
+                                              "norm": "sum"}
+    assert E.category_kwargs(frozenset({"label_map"})) == {"logit_scale": 100.0,
+                                                           "norm": "sum"}
+    assert E.category_kwargs(frozenset({"label_map", "category"})) == {}
+    out = E.rewrite(PROGRAM, frozenset({"isolation"}))
+    assert "color" not in out and out["relations"][0]["relation_name"] == "isolated"
+    assert E.rewrite(None, frozenset()) is None
+
+
 def test_report(tmp_path, monkeypatch):
     from experiments.executor import runner as R
     n = 4
@@ -59,15 +76,21 @@ def test_report(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "strata", lambda rs, split: {r["row_idx"]: (False, True)
                                                         for r in rs})
     monkeypatch.setattr(E, "sha256", lambda _p: "x")
+    monkeypatch.setattr(E, "lasp_wall_features", None)   # no wall here
     assert E.main(["--parses", "data/parses/dev/x.jsonl", "--out", str(tmp_path),
-                   "--arms", "full", "no_colour", "no_isolation", "no_rank",
-                   "--n-boot", "100"]) == 0
+                   "--only", "colour", "isolation", "rank", "--n-boot", "100"]) == 0
     report = json.loads((tmp_path / "x.json").read_text())
     arms = report["arms"]
-    assert set(arms) == {"full", "no_colour", "no_isolation", "no_rank"}
-    assert arms["full"]["accuracy"]["overall"]["total"] == 4
-    assert "p_holm" in arms["no_colour"]["full_minus_arm"]
-    # colour is what separates the two chairs here: without it the target loses
-    assert arms["full"]["accuracy"]["overall"]["accuracy_pp"] == 75.0
-    assert arms["no_colour"]["full_minus_arm"]["estimate_pp"] == 75.0
-    assert arms["no_isolation"]["full_minus_arm"]["estimate_pp"] == 0.0
+    assert report["mode"] == "add" and report["reference"] == "baseline"
+    assert set(arms) == {"baseline", "+colour", "+isolation", "+rank", "all"}
+    assert arms["baseline"]["accuracy"]["overall"]["total"] == 4
+    # baseline: no colour, no isolation -> the two chairs tie; colour alone wins
+    assert arms["+colour"]["delta"]["estimate_pp"] > 0
+    assert "p_holm" in arms["+colour"]["delta"]
+    # isolation alone favours the other chair
+    assert arms["+isolation"]["accuracy"]["overall"]["accuracy_pp"] == 0.0
+
+    assert E.main(["--parses", "data/parses/dev/x.jsonl", "--out", str(tmp_path),
+                   "--mode", "remove", "--only", "colour", "--n-boot", "100"]) == 0
+    rem = json.loads((tmp_path / "x_remove.json").read_text())
+    assert rem["arms"]["-colour"]["delta"]["estimate_pp"] == 75.0

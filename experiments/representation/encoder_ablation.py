@@ -1,34 +1,41 @@
 #!/usr/bin/env python3
-"""Scene-encoder interventions, one at a time: leave-one-out from the full system.
+"""Scene-encoder interventions, one at a time, on dev.
 
-The extended representation adds several things to LaSP's. Each arm below
-takes ONE of them back to LaSP (or out, where LaSP has none) and keeps
-everything else of the full system -- parses, executor, the other encoders --
-so its paired difference to ``full`` is that intervention's contribution in
-context. The ablation's ``lasp`` representation level removes them all at once
-(experiments/ablation); this splits that number up.
+The extended representation adds six interventions to LaSP's. Each can be on
+or off independently:
 
-    full           the full system (extended representation)
-    no_colour      no colour evidence (every node's colour removed)
-    no_isolation   no isolation encoder (``isolated`` relations dropped, as
-                   LaSP's table lacks it)
-    lasp_wall      LaSP's own against-the-wall encoder in place of the thesis
-                   wall encoder (annotated wall boxes)
-    no_rank        ordinal ranks ignored (rank 2+, as LaSP)
-    raw_labels     heads matched against raw Nr3D labels, not ScanNet's
-                   cleaned classes (label map off)
-    lasp_category  LaSP's category matching: raw labels, CLIP logit scale 100,
-                   sum-normalised (instead of label map, scale 50, peak)
+    colour        colour evidence (off: every node's colour removed)
+    isolation     the isolation encoder (off: ``isolated`` relations dropped,
+                  as LaSP's table lacks it)
+    wall          the new against-the-wall encoder (off: LaSP's own encoder)
+    rank          ordinal ranks, rank 2+ (off: ranks ignored, as LaSP)
+    label_map     heads and labels mapped to ScanNet's cleaned classes
+                  (off: raw Nr3D labels)
+    category      category scoring with CLIP logit scale 50, peak-normalised
+                  (off: LaSP's scale 100, sum-normalised)
 
-Arms are scored one after another (an arm that changes the category encoder
-needs its own features), each by the in-process runner (top-k tie-break; a row
-without a program is a miss). Paired against ``full``: exact McNemar,
-bootstrap CI, Holm over the arms.
+``--mode add`` (default) starts from the BASELINE -- every intervention off --
+and scores the baseline plus each intervention on its own, plus everything on
+(``all``, for reference: whether the separate gains add up). Paired against
+the baseline: delta = arm - baseline, positive = the intervention helps.
+The final full-system numbers on test belong to the ablation
+(experiments/ablation), not here.
 
-    python -m experiments.representation.encoder_ablation --confirm-on-test \\
-        --parses data/parses/test/nr3d_test_student_tree_v1_ext.jsonl
-    python -m experiments.representation.encoder_ablation \\
-        --parses data/parses/dev/nr3d_dev_student_tree_v1_ext.jsonl --arms full no_colour
+``--mode remove`` is the reverse, for reference: the full system minus one
+intervention at a time (delta = full - arm).
+
+The baseline is the extended pipeline with every intervention reverted; it is
+close to, but not the same code as, the ablation's ``lasp`` representation
+(which runs LaSP's own encoders and predicate table).
+
+Every arm runs the same parses and executor; arms are scored one after
+another (a category change needs its own features) by the in-process runner
+(top-k tie-break; a row without a program is a miss). Exact McNemar, bootstrap
+CI, Holm over the arms.
+
+    python -m experiments.parser_adaptation.checkpoint_parses --arm student
+    python -m experiments.representation.encoder_ablation
+    python -m experiments.representation.encoder_ablation --mode remove
 """
 from __future__ import annotations
 
@@ -52,19 +59,17 @@ from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
 from grounding.resolution.stage2 import guard_split
 
 OUT = RESULTS / "representation" / "encoder_ablation"
-DEFAULT_TEST = "data/parses/test/nr3d_test_student_tree_v1_ext.jsonl"
+DEFAULT_DEV = "data/parses/dev/nr3d_dev_student_tree_v1_ext.jsonl"
 
-ARMS = ("full", "no_colour", "no_isolation", "lasp_wall", "no_rank", "raw_labels",
-        "lasp_category")
+INTERVENTIONS = ("colour", "isolation", "wall", "rank", "label_map", "category")
 
 LABELS = {
-    "full": "full system (extended representation)",
-    "no_colour": "- colour",
-    "no_isolation": "- isolation",
-    "lasp_wall": "thesis wall encoder -> LaSP's",
-    "no_rank": "- ordinal rank",
-    "raw_labels": "- ScanNet label map (raw labels)",
-    "lasp_category": "category matching -> LaSP's (raw, scale 100, sum)",
+    "colour": "colour",
+    "isolation": "isolation encoder",
+    "wall": "wall encoder",
+    "rank": "ordinal rank",
+    "label_map": "ScanNet label map",
+    "category": "category scoring (scale 50, peak)",
 }
 
 
@@ -95,10 +100,14 @@ def drop_relation(program, name):
     return out
 
 
-PROGRAMS = {
-    "no_colour": strip_colour,
-    "no_isolation": lambda p: drop_relation(p, "isolated"),
-}
+def rewrite(program, enabled: frozenset):
+    if not program:
+        return program
+    if "colour" not in enabled:
+        program = strip_colour(program)
+    if "isolation" not in enabled:
+        program = drop_relation(program, "isolated")
+    return program
 
 
 # --- encoder swaps -----------------------------------------------------------------
@@ -138,30 +147,59 @@ def category_setting(*, labels=None, logit_scale=None, norm=None):
         label_map.LABEL_COLUMN, build.CATEGORY_LOGIT_SCALE, build.CATEGORY_NORM = saved
 
 
-SETTINGS = {
-    "raw_labels": dict(labels="raw"),
-    "lasp_category": dict(labels="raw", logit_scale=100.0, norm="sum"),
-}
+def category_kwargs(enabled: frozenset) -> dict:
+    out = {}
+    if "label_map" not in enabled:
+        out["labels"] = "raw"
+    if "category" not in enabled:
+        out.update(logit_scale=100.0, norm="sum")
+    return out
 
 
-# --- run --------------------------------------------------------------------------
+# --- arms --------------------------------------------------------------------------
 
-def run_arm(arm, rows, config, stats):
-    score = R.default_score(config.updated(use_rank=False) if arm == "no_rank" else config)
-    rewrite = PROGRAMS.get(arm)
-    program_of = (lambda _a, row: rewrite(row["json_obj"]) if row.get("json_obj")
-                  else None) if rewrite else None
-    features = lasp_wall_features if arm == "lasp_wall" else None
-    with category_setting(**SETTINGS.get(arm, {})):
-        return R.evaluate_arms(rows, {arm: score}, program_of=program_of,
-                               features=features, stats=stats)[arm]
+def arms_for(mode: str, only=None) -> dict[str, frozenset]:
+    """arm name -> the interventions it has on."""
+    chosen = [i for i in INTERVENTIONS if not only or i in only]
+    every = frozenset(INTERVENTIONS)
+    if mode == "add":
+        arms = {"baseline": frozenset()}
+        arms.update({f"+{i}": frozenset({i}) for i in chosen})
+        arms["all"] = every
+    else:
+        arms = {"full": every}
+        arms.update({f"-{i}": every - {i} for i in chosen})
+    return arms
+
+
+def arm_label(arm: str) -> str:
+    if arm == "baseline":
+        return "baseline (all interventions off)"
+    if arm == "all":
+        return "all interventions on"
+    if arm == "full":
+        return "full system (all interventions on)"
+    return ("+ " if arm[0] == "+" else "w/o ") + LABELS[arm[1:]]
+
+
+def run_arm(enabled: frozenset, rows, config, stats):
+    cfg = config if "rank" in enabled else config.updated(use_rank=False)
+    score = R.default_score(cfg)
+    features = None if "wall" in enabled else lasp_wall_features
+    with category_setting(**category_kwargs(enabled)):
+        return R.evaluate_arms(
+            rows, {"arm": score},
+            program_of=lambda _a, row: rewrite(row.get("json_obj"), enabled),
+            features=features, stats=stats)["arm"]
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--parses", default=DEFAULT_TEST)
-    ap.add_argument("--arms", nargs="+", default=list(ARMS), choices=list(ARMS))
+    ap.add_argument("--parses", default=DEFAULT_DEV)
+    ap.add_argument("--mode", choices=["add", "remove"], default="add")
+    ap.add_argument("--only", nargs="+", choices=list(INTERVENTIONS), default=None,
+                    help="score only these interventions (plus the reference arms)")
     ap.add_argument("--confirm-on-test", action="store_true")
     ap.add_argument("--norm-overrides", default=None,
                     help="executor mapping for every arm (e.g. the dev selection)")
@@ -170,55 +208,59 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args(argv)
     guard_split(args.parses, args.confirm_on_test)
-    arms = ["full", *[a for a in args.arms if a != "full"]]
 
+    arms = arms_for(args.mode, args.only)
+    reference = "baseline" if args.mode == "add" else "full"
     rows = R.load_all_rows(args.parses)
     split = R.split_of_parses(args.parses)
     flags, keys = R.strata(rows, split), R.keys_of(rows)
     config = DEFAULT_RESOLVER.updated(norm_overrides=load_norm_overrides(args.norm_overrides))
     stats = Counter()
     correct = {}
-    for arm in arms:
+    for arm, enabled in arms.items():
         t0 = time.time()
-        print(f"\n=== {arm}: {LABELS[arm]} ===", flush=True)
-        correct[arm] = run_arm(arm, rows, config, stats)
+        print(f"\n=== {arm}: {arm_label(arm)} ===", flush=True)
+        correct[arm] = run_arm(enabled, rows, config, stats)
         print(f"  {100 * sum(correct[arm].values()) / len(rows):.2f}%  "
               f"({time.time() - t0:.0f}s)")
 
-    ref = R.as_array(correct["full"], keys)
+    ref = R.as_array(correct[reference], keys)
     results = {}
-    for arm in arms:
-        entry = {"label": LABELS[arm],
+    for arm, enabled in arms.items():
+        entry = {"label": arm_label(arm), "enabled": sorted(enabled),
                  "accuracy": R.accuracy_summary(correct[arm], flags)}
-        if arm != "full":
-            # full - arm: positive = what the intervention adds
-            c = S.simple_contrast(ref, R.as_array(correct[arm], keys),
-                                  n_boot=args.n_boot, seed=args.seed)
-            entry["full_minus_arm"] = c
+        if arm != reference:
+            y = R.as_array(correct[arm], keys)
+            # add: arm - baseline; remove: full - arm. Positive = intervention helps
+            entry["delta"] = (S.simple_contrast(y, ref, n_boot=args.n_boot, seed=args.seed)
+                              if args.mode == "add" else
+                              S.simple_contrast(ref, y, n_boot=args.n_boot, seed=args.seed))
         results[arm] = entry
-    ablated = [a for a in arms if a != "full"]
-    for arm, p in zip(ablated, S.holm([results[a]["full_minus_arm"]["p_exact"]
-                                       for a in ablated])):
-        results[arm]["full_minus_arm"]["p_holm"] = p
+    tested = [a for a in arms if a != reference]
+    for arm, p in zip(tested, S.holm([results[a]["delta"]["p_exact"] for a in tested])):
+        results[arm]["delta"]["p_holm"] = p
 
     report = {"producer": "experiments/representation/encoder_ablation.py",
               "git_commit": git_commit(), "command": " ".join(sys.argv),
+              "mode": args.mode, "reference": reference,
               "parses": {"path": args.parses, "sha256": sha256(REPO_ROOT / args.parses)},
               "split": split, "n_rows": len(rows), "excluded": dict(stats),
               "executor": {"norm_mode": config.norm_mode,
                            "norm_overrides": dict(config.norm_overrides)},
-              "conventions": "full_minus_arm: positive = the intervention helps; "
-                             "exact sign-flip (McNemar) p, Holm over the arms",
+              "conventions": ("delta = arm - baseline" if args.mode == "add"
+                              else "delta = full - arm")
+                             + "; positive = the intervention helps; exact "
+                               "sign-flip (McNemar) p, Holm over the arms",
               "arms": results}
     out = args.out if args.out.is_absolute() else REPO_ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{Path(args.parses).stem}.json"
+    path = out / f"{Path(args.parses).stem}{'' if args.mode == 'add' else '_remove'}.json"
     path.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"\n{'arm':<16}{'acc':>8}{'Δ full-arm':>12}{'p (Holm)':>10}")
+    print(f"\n{'arm':<14}{'acc':>8}{'Δ (pp)':>10}{'p (Holm)':>10}")
     for arm, e in results.items():
-        c = e.get("full_minus_arm")
-        tail = f"{c['estimate_pp']:>+12.2f}{c['p_holm']:>10.2g}" if c else ""
-        print(f"{arm:<16}{e['accuracy']['overall']['accuracy_pp']:>8.2f}{tail}")
+        c = e.get("delta")
+        tail = f"{c['estimate_pp']:>+10.2f}{c['p_holm']:>10.2g}" if c else ""
+        print(f"{arm:<14}{e['accuracy']['overall']['accuracy_pp']:>8.2f}{tail}")
     print(f"wrote {path}")
     return 0
 
