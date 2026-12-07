@@ -17,7 +17,8 @@ from grounding.resolution import evaluate as _evaluate
 from grounding.resolution.resolver import parse as _resolver_parse
 from grounding.paths import CORPORA, RAW
 from grounding.resolution.config import (
-    COLOR_MODES, DEFAULT_RESOLVER, FROZEN_RESOLVER, NORM_MODES, load_norm_overrides,
+    CATEGORY_SCALE, COLOR_MODES, DEFAULT_RESOLVER, FROZEN_RESOLVER, NORM_MODES,
+    load_category_scale, load_norm_overrides,
 )
 
 
@@ -36,14 +37,25 @@ def _split_flags(dataset_idx):
 
 parse = partial(_resolver_parse, rel_num=rel_num, valid_relations=ALL_VALID_RELATIONS)
 
+
+def executor_category_scale(args) -> float:
+    """--category_scale, else the selection file's, else the features' own."""
+    scale = getattr(args, "category_scale", None)
+    if scale is None:
+        scale = load_category_scale(getattr(args, "norm_overrides", None))
+    return CATEGORY_SCALE if scale is None else float(scale)
+
 def eval_nr3d(args):
     config = DEFAULT_RESOLVER.updated(
         norm_mode=args.norm_mode, color_mode=args.color_mode, use_rank=args.use_rank,
         ordinal_tau=(DEFAULT_RESOLVER.ordinal_tau if args.ordinal_tau is None
                      else args.ordinal_tau),
-        norm_overrides=load_norm_overrides(getattr(args, "norm_overrides", None)))
+        norm_overrides=load_norm_overrides(getattr(args, "norm_overrides", None)),
+        category_scale=executor_category_scale(args))
     if config.norm_overrides:
         print(f"norm overrides: {dict(config.norm_overrides)}")
+    if config.category_scale != CATEGORY_SCALE:
+        print(f"category logit scale: {config.category_scale:g}")
     global _SPLIT
     _SPLIT = getattr(args, "split", "test")
     dataset = Nr3DDataset(split=_SPLIT, label_type=args.label_type)
@@ -218,6 +230,9 @@ def main():
                              "artifacts/results/executor/selection.json). Keys "
                              "are relation names, or name|ranked; relations not "
                              "named use --norm_mode")
+    parser.add_argument("--category_scale", type=float, default=None,
+                        help="CLIP logit scale of the category term (default: the "
+                             "--norm_overrides selection file's, else 100)")
     parser.add_argument("--ordinal_tau", type=float, default=None,
                         help="decay length of the ordinal raw score, in rank "
                              "positions (default 1.0). Resolution-time, so a "

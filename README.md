@@ -365,11 +365,18 @@ python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note 
 python -m experiments.parser_adaptation.import_lasp_parses
 python -m experiments.ablation run --parsers lasp_gpt4o
 
+# 3c LaSP's parser on dev (GPT-4o with LaSP's own prompt from a LaSP checkout;
+#   needs OPENAI_API_KEY) and the baseline's failure causes on dev
+python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP prompt> --limit 20
+python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP prompt>
+python -m experiments.error_analysis.categorise \
+    --parses data/parses/dev/nr3d_dev_lasp_gpt4o.jsonl --representation lasp --executor lasp
+
 # 4 [train] dev parses of the full-system parser (FULL = best student on dev;
 #   python -m experiments.paper.full_system prints which one it is)
 python -m experiments.parser_adaptation.checkpoint_parses --arm FULL
 
-# 5 [eval] executor: every sigmoid/softmax mapping on dev, then test
+# 5 [eval] executor: every sigmoid/softmax mapping at CLIP scale 100 and 50 on dev, then test
 python -m experiments.executor.mapping_search search \
     --parses data/parses/dev/nr3d_dev_FULL_tree_v1_ext.jsonl
 python -m experiments.executor.mapping_search confirm --confirm-on-test \
@@ -406,6 +413,17 @@ those). It selects the best mapping (ties: fewest softmax relations) and
 reports a scene-grouped 5-fold cross-validated accuracy of that selection,
 which is the dev number to quote. `ResolverConfig.norm_overrides` carries a
 per-relation mapping; `--norm_overrides` passes one to both evaluators.
+
+The CLIP logit scale of the category term (the inverse temperature of the
+softmax that turns head-to-label similarities into category scores; LaSP's
+100) is an executor setting too: `ResolverConfig.category_scale`. Category
+features are built at 100 and peak-normalised (the best-matching label scores
+1), so another scale s is exact without rebuilding: the score to the power
+s/100. The search repeats its enumeration at each `--category-scales` (default
+100 50) and selects over every (scale, mapping) pair (ties: scale 100). The
+selection file records the scale, and the evaluators read it with the mapping.
+Feature tensors record their category settings; the ablation rebuilds
+extended features made under other settings (e.g. the earlier scale 50).
 
 The full-system study (`experiments/paper/full_system.py`) crosses the three
 interventions at their full and baseline levels: parser (the best distilled

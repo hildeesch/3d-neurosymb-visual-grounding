@@ -10,9 +10,10 @@ relation is hand-picked:
     search   on dev: every assignment over the K relations (2^K mappings) is
              scored exactly, and the best one is written to
              artifacts/results/executor/selection.json
-    confirm  on test (--confirm-on-test): all-sigmoid, all-softmax and the
-             dev-selected mapping (plus LaSP's raw softmax for reference),
-             paired against all-sigmoid
+    confirm  on test (--confirm-on-test): at each scale all-sigmoid,
+             all-softmax and the best mapping of that scale on dev, plus the
+             dev selection and LaSP's raw softmax for reference, paired
+             against all-sigmoid at scale 100
 
 Exact and cheap: a row's prediction depends only on the maps of the relations
 its program uses (at any level, anchors included), so each row is executed
@@ -27,8 +28,16 @@ also separates a relation with a rank in the program ("closest" = near rank 1,
 "second from the left") as ``name|ranked``: the exclusive/threshold distinction
 of the typed-calibration hypothesis.
 
-Selection: the highest dev accuracy; ties go to the mapping with the fewest
-softmax relations (closest to the shipped all-sigmoid), then the lowest index.
+CLIP logit scale: the category term's softmax temperature is an executor
+setting too. ``--category-scales`` (default 100 50) repeats the enumeration
+at each scale (100 = LaSP's, the scale the features are built at; another
+scale re-scores the peak-normalised category scores exactly, see
+``grounding.resolution.config.temper_category``), and the selection is over
+every (scale, mapping) pair.
+
+Selection: the highest dev accuracy; ties go to the scale listed first (100),
+then to the mapping with the fewest softmax relations (closest to the shipped
+all-sigmoid), then the lowest index.
 Relations never seen on dev keep the sigmoid. Because the best of 2^K mappings
 is optimistic on the rows that chose it, ``search`` also reports a
 scene-grouped k-fold cross-validated accuracy of the selection procedure
@@ -57,8 +66,8 @@ from grounding.paths import REPO_ROOT, RESULTS
 from grounding.parsing.fields import relations as program_relations
 from grounding.representation.pipeline import ALL_VALID_RELATIONS
 from grounding.resolution.artifacts import git_commit, sha256
-from grounding.resolution.config import (BASELINE_RESOLVER, DEFAULT_RESOLVER,
-                                         RANKED_SUFFIX)
+from grounding.resolution.config import (BASELINE_RESOLVER, CATEGORY_SCALE,
+                                         DEFAULT_RESOLVER, RANKED_SUFFIX)
 from grounding.resolution.resolver import program_ranked
 from grounding.resolution.stage2 import guard_split, row_key
 
@@ -73,6 +82,8 @@ MAX_KEYS = 24
 MAX_ROW_KEYS = 10
 
 DEFAULT_DEV = "data/parses/dev/nr3d_dev_student_tree_v1_ext.jsonl"
+#: CLIP logit scales of the category term tried by default: LaSP's 100, and 50
+DEFAULT_SCALES = (CATEGORY_SCALE, 50.0)
 DEFAULT_TEST = "data/parses/test/nr3d_test_student_tree_v1_ext.jsonl"
 
 
@@ -92,15 +103,21 @@ def row_keys(program, mode: str = "name") -> list[str]:
     return sorted(keys)
 
 
-def config_for(assignment: dict[str, str]):
-    """The shipped resolver with these relations mapped as given."""
+def config_for(assignment: dict[str, str], scale: float = CATEGORY_SCALE):
+    """The shipped resolver with these relations mapped as given, at ``scale``."""
     overrides = {k: m for k, m in assignment.items() if m != SIGMOID}
-    return DEFAULT_RESOLVER.updated(norm_mode=SIGMOID, norm_overrides=overrides)
+    return DEFAULT_RESOLVER.updated(norm_mode=SIGMOID, norm_overrides=overrides,
+                                    category_scale=scale)
+
+
+def scale_key(scale: float) -> str:
+    """A scale as a JSON key / arm suffix: 100.0 -> "100"."""
+    return f"{float(scale):g}"
 
 
 # --- dev tables ----------------------------------------------------------------
 
-def row_tables(rows, mode: str, stats: Counter):
+def row_tables(rows, mode: str, stats: Counter, scale: float = CATEGORY_SCALE):
     """Per row: (keys, table) with table[a] = correct under local assignment a.
 
     Bit i of ``a`` set = key i mapped by the softmax. Also returns the raw
@@ -113,7 +130,7 @@ def row_tables(rows, mode: str, stats: Counter):
 
     def scorer(assign_key):
         if assign_key not in scorers:
-            scorers[assign_key] = R.default_score(config_for(dict(assign_key)))
+            scorers[assign_key] = R.default_score(config_for(dict(assign_key), scale))
         return scorers[assign_key]
 
     runnable = [r for r in rows if r.get("json_obj")]
@@ -195,20 +212,43 @@ def folds_by_scene(rows, k: int, seed: int) -> dict[int, int]:
     return {int(row_key(r)): fold(r["scan_id"]) for r in rows}
 
 
-def cross_validate(tables, keys_global, folds, k):
-    """Held-out correct counts of the selection procedure and the uniform maps."""
+def best_over_scales(accs: dict[float, np.ndarray]) -> tuple[float, int, int]:
+    """(scale, g, mappings tied at the max over every scale).
+
+    Ties go to the scale listed first, then fewest softmax, then lowest g.
+    """
+    top = max(int(a.max()) for a in accs.values())
+    n_tied = sum(int((a == top).sum()) for a in accs.values())
+    for scale, acc in accs.items():
+        if int(acc.max()) == top:
+            g, _ = best_assignment(acc)
+            return scale, g, n_tied
+    raise AssertionError("no scale reaches the maximum")
+
+
+def cross_validate(tables_by_scale, keys_global, folds, k):
+    """Held-out correct counts of the selection procedure and the uniform maps.
+
+    The procedure picks the best (scale, mapping) on the other folds. The
+    uniform maps are at the first scale (100), plus all-sigmoid at each scale.
+    """
     all_ones = 2 ** len(keys_global) - 1
+    first = next(iter(tables_by_scale))
     held = Counter()
     per_fold = []
     for f in range(k):
         train = {key for key, ff in folds.items() if ff != f}
         test = {key for key, ff in folds.items() if ff == f}
-        g, _ = best_assignment(global_accuracy(tables, keys_global, train))
-        acc_test = global_accuracy(tables, keys_global, test)
-        held["selected"] += int(acc_test[g])
-        held["all_sigmoid"] += int(acc_test[0])
-        held["all_softmax"] += int(acc_test[all_ones])
-        per_fold.append({"fold": f, "n": len(test),
+        scale, g, _ = best_over_scales(
+            {s: global_accuracy(t, keys_global, train) for s, t in tables_by_scale.items()})
+        acc_test = {s: global_accuracy(t, keys_global, test)
+                    for s, t in tables_by_scale.items()}
+        held["selected"] += int(acc_test[scale][g])
+        held["all_sigmoid"] += int(acc_test[first][0])
+        held["all_softmax"] += int(acc_test[first][all_ones])
+        for s, a in acc_test.items():
+            held[f"all_sigmoid@{scale_key(s)}"] += int(a[0])
+        per_fold.append({"fold": f, "n": len(test), "category_scale": scale,
                          "selected_softmax": sorted(k_ for k_, m in
                                                     decode(g, keys_global).items()
                                                     if m == SOFTMAX)})
@@ -223,16 +263,38 @@ def cmd_search(args) -> int:
     n = len(rows)
     stats = Counter()
     t0 = time.time()
-    tables, lasp = row_tables(rows, args.keys, stats)
-    keys_global = sorted({k for keys, _ in tables.values() for k in keys})
+    scales = list(dict.fromkeys(float(x) for x in args.category_scales))
+    tables_by_scale, lasp = {}, None
+    for scale in scales:
+        print(f"category logit scale {scale_key(scale)}: scoring every row's "
+              "local mappings", flush=True)
+        tables_by_scale[scale], lasp_s = row_tables(rows, args.keys, stats, scale)
+        lasp = lasp if lasp is not None else lasp_s
+    keys_global = sorted({k for t in tables_by_scale.values()
+                          for keys, _ in t.values() for k in keys})
+    first = scales[0]
+    tables = tables_by_scale[first]
     use = Counter(k for keys, _ in tables.values() for k in keys)
-    acc = global_accuracy(tables, keys_global)
+    accs = {s: global_accuracy(t, keys_global) for s, t in tables_by_scale.items()}
+    acc = accs[first]
     all_ones = 2 ** len(keys_global) - 1
-    g, n_tied = best_assignment(acc)
+    scale, g, n_tied = best_over_scales(accs)
     best = decode(g, keys_global)
 
     def pp(c):
         return round(100 * int(c) / n, 2)
+
+    per_scale = {}
+    for s_, a in accs.items():
+        g_s, _ = best_assignment(a)
+        per_scale[scale_key(s_)] = {
+            "category_scale": s_,
+            "all_sigmoid_pp": pp(a[0]), "all_softmax_pp": pp(a[all_ones]),
+            "best_pp": pp(a[g_s]),
+            "best_softmax": sorted(k for k, m in decode(g_s, keys_global).items()
+                                   if m == SOFTMAX),
+            "best_norm_overrides": {k: m for k, m in decode(g_s, keys_global).items()
+                                    if m != SIGMOID}}
 
     marginal = []
     for i, k in enumerate(keys_global):
@@ -244,7 +306,7 @@ def cmd_search(args) -> int:
             "selected": best[k]})
     order = np.argsort(-acc, kind="stable")[:args.top]
     folds = folds_by_scene(rows, args.folds, args.seed)
-    held, per_fold = cross_validate(tables, keys_global, folds, args.folds)
+    held, per_fold = cross_validate(tables_by_scale, keys_global, folds, args.folds)
     lasp_correct = sum(lasp.values())
 
     report = {
@@ -254,11 +316,13 @@ def cmd_search(args) -> int:
         "n_rows": n, "keys_mode": args.keys, "maps": {"0": SIGMOID, "1": SOFTMAX},
         "keys": keys_global, "rows_per_key": dict(use),
         "n_mappings": int(acc.size), "excluded": dict(stats),
+        "category_scales": scales,
         "dev": {
             "lasp_raw_softmax_pp": pp(lasp_correct),
             "all_sigmoid_pp": pp(acc[0]),
             "all_softmax_pp": pp(acc[all_ones]),
-            "selected_pp": pp(acc[g]),
+            "selected_pp": pp(accs[scale][g]),
+            "selected_category_scale": scale,
             "n_tied_at_best": n_tied,
             "worst_pp": pp(acc.min()),
             "median_pp": round(float(np.median(acc)) * 100 / n, 2),
@@ -268,12 +332,15 @@ def cmd_search(args) -> int:
             "selected_pp": pp(held["selected"]),
             "all_sigmoid_pp": pp(held["all_sigmoid"]),
             "all_softmax_pp": pp(held["all_softmax"]),
+            **{f"all_sigmoid@{scale_key(s_)}_pp": pp(held[f"all_sigmoid@{scale_key(s_)}"])
+               for s_ in scales},
             "per_fold": per_fold,
             "note": "held-out accuracy of 'pick the best mapping on the other "
                     "folds'; quote this, not selected_pp, as the dev estimate",
         },
-        "selected": {"index": g, "softmax": sorted(k for k, m in best.items()
-                                                    if m == SOFTMAX),
+        "per_scale": per_scale,
+        "selected": {"index": g, "category_scale": scale,
+                     "softmax": sorted(k for k, m in best.items() if m == SOFTMAX),
                      "sigmoid": sorted(k for k, m in best.items() if m == SIGMOID)},
         "marginal": marginal,
         "top": [{"pp": pp(acc[i]), "softmax": sorted(k for k, m in
@@ -291,6 +358,11 @@ def cmd_search(args) -> int:
         "norm_mode": SIGMOID,
         # Only the relations that differ from norm_mode; the evaluators read this
         "norm_overrides": {k: m for k, m in best.items() if m != SIGMOID},
+        # CLIP logit scale of the category term; the evaluators read this too
+        "category_scale": scale,
+        "per_scale": {k: {"category_scale": v["category_scale"],
+                          "norm_overrides": v["best_norm_overrides"],
+                          "dev_pp": v["best_pp"]} for k, v in per_scale.items()},
         "dev_selected_pp": report["dev"]["selected_pp"],
         "dev_cv_pp": report["cross_validation"]["selected_pp"],
     }
@@ -306,7 +378,11 @@ def print_search(r):
     print(f"  LaSP raw softmax   {d['lasp_raw_softmax_pp']:6.2f}")
     print(f"  all z-softmax      {d['all_softmax_pp']:6.2f}")
     print(f"  all z-sigmoid      {d['all_sigmoid_pp']:6.2f}   (shipped)")
-    print(f"  best mapping       {d['selected_pp']:6.2f}   ({d['n_tied_at_best']} tied); "
+    for key, ps in r.get("per_scale", {}).items():
+        print(f"  CLIP scale {key:>5}: all-sigmoid {ps['all_sigmoid_pp']:6.2f}, "
+              f"all-softmax {ps['all_softmax_pp']:6.2f}, best {ps['best_pp']:6.2f}")
+    print(f"  selected           {d['selected_pp']:6.2f}   ({d['n_tied_at_best']} tied); "
+          f"CLIP scale {scale_key(r['selected']['category_scale'])}, "
           f"softmax on: {', '.join(r['selected']['softmax']) or 'none'}")
     print(f"  {cv['folds']}-fold CV (scene-grouped): selected {cv['selected_pp']:.2f}, "
           f"all-sigmoid {cv['all_sigmoid_pp']:.2f}, all-softmax {cv['all_softmax_pp']:.2f}")
@@ -327,13 +403,7 @@ def cmd_confirm(args) -> int:
     split = R.split_of_parses(args.parses)
     flags = R.strata(rows, split)
     keys = R.keys_of(rows)
-    configs = {
-        "lasp_raw_softmax": DEFAULT_RESOLVER.updated(norm_mode=BASELINE_RESOLVER["norm_mode"]),
-        "all_softmax": DEFAULT_RESOLVER.updated(norm_mode=SOFTMAX),
-        "all_sigmoid": DEFAULT_RESOLVER.updated(norm_mode=SIGMOID),
-        "selected": DEFAULT_RESOLVER.updated(norm_mode=SIGMOID,
-                                             norm_overrides=selection["norm_overrides"]),
-    }
+    configs = confirm_configs(selection)
     stats = Counter()
     correct = R.evaluate_arms(rows, {a: R.default_score(c) for a, c in configs.items()},
                               stats=stats)
@@ -354,7 +424,12 @@ def cmd_confirm(args) -> int:
         "selection": {"path": str(sel_path.relative_to(REPO_ROOT))
                       if sel_path.is_relative_to(REPO_ROOT) else str(sel_path),
                       "norm_overrides": selection["norm_overrides"],
+                      "category_scale": selection.get("category_scale", CATEGORY_SCALE),
                       "chosen_on": selection.get("chosen_on")},
+        "arm_settings": {a: {"norm_mode": c.norm_mode,
+                             "norm_overrides": dict(c.norm_overrides),
+                             "category_scale": c.category_scale}
+                         for a, c in configs.items()},
         "arms": arms,
     }
     out = Path(args.out)
@@ -374,6 +449,36 @@ def cmd_confirm(args) -> int:
     return 0
 
 
+def confirm_configs(selection: dict) -> dict:
+    """Arms confirmed on test: LaSP's raw softmax, then per CLIP scale the
+    uniform maps and that scale's best mapping on dev, then the selection.
+
+    Arms at scale 100 keep their plain names (all_sigmoid, all_softmax, best);
+    others carry the scale (all_sigmoid@50).
+    """
+    chosen = float(selection.get("category_scale", CATEGORY_SCALE))
+    per_scale = selection.get("per_scale") or {
+        scale_key(chosen): {"category_scale": chosen,
+                            "norm_overrides": selection["norm_overrides"]}}
+    configs = {"lasp_raw_softmax":
+               DEFAULT_RESOLVER.updated(norm_mode=BASELINE_RESOLVER["norm_mode"])}
+    for key, entry in per_scale.items():
+        scale = float(entry["category_scale"])
+        tag = "" if scale == CATEGORY_SCALE else f"@{scale_key(scale)}"
+        configs[f"all_softmax{tag}"] = DEFAULT_RESOLVER.updated(
+            norm_mode=SOFTMAX, category_scale=scale)
+        configs[f"all_sigmoid{tag}"] = DEFAULT_RESOLVER.updated(
+            norm_mode=SIGMOID, category_scale=scale)
+        configs[f"best{tag}"] = DEFAULT_RESOLVER.updated(
+            norm_mode=SIGMOID, norm_overrides=entry["norm_overrides"],
+            category_scale=scale)
+    configs["selected"] = DEFAULT_RESOLVER.updated(
+        norm_mode=SIGMOID, norm_overrides=selection["norm_overrides"],
+        category_scale=chosen)
+    configs.setdefault("all_sigmoid", DEFAULT_RESOLVER.updated(norm_mode=SIGMOID))
+    return configs
+
+
 def _pp(v) -> str:
     return "-" if v is None else f"{v:.2f}"
 
@@ -388,6 +493,9 @@ def build_parser():
     p.add_argument("--folds", type=int, default=5)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--top", type=int, default=10)
+    p.add_argument("--category-scales", type=float, nargs="+", default=list(DEFAULT_SCALES),
+                   help="CLIP logit scales of the category term to try (first = "
+                        "preferred on ties; default: 100 50)")
     p.add_argument("--out", default=str(OUT.relative_to(REPO_ROOT)))
     p.set_defaults(run=cmd_search)
     p = sub.add_parser("confirm", help="the three mappings (+ LaSP) on test")

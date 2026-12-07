@@ -52,7 +52,21 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
                    "all_sigmoid_pp": 63.0, "selected_pp": 64.0},
            "cross_validation": {"all_softmax_pp": 62.0, "all_sigmoid_pp": 63.0,
                                 "selected_pp": 63.2},
-           "selected": {"softmax": ["far"]}})
+           "per_scale": {"100": {"category_scale": 100.0, "all_sigmoid_pp": 63.0,
+                                 "all_softmax_pp": 62.0, "best_pp": 64.0,
+                                 "best_softmax": ["far"]},
+                         "50": {"category_scale": 50.0, "all_sigmoid_pp": 62.5,
+                                "all_softmax_pp": 61.0, "best_pp": 63.1,
+                                "best_softmax": []}},
+           "selected": {"softmax": ["far"], "category_scale": 100.0}})
+    # an encoder run from before the CLIP scale moved to the executor: stale
+    write(res / "representation" / "encoder_ablation" / "nr3d_dev_student_tree_v1_ext.json",
+          {"arms": {"baseline": {}, "+category": {}}})
+    write(res / "error_analysis" / "nr3d_dev_lasp_gpt4o__lasp__lasp" / "report.json",
+          {"n_rows": 3000, "accuracy": 62.0, "n_failures": 1140,
+           "attribution": {"table": [{"cause": "conditions", "label": "Conditions "
+                                      "favour the chosen object", "n": 1140,
+                                      "pct_of_failures": 100.0, "pct_of_rows": 38.0}]}})
     write(res / "error_analysis" / "nr3d_test_student_tree_v1_ext" / "report.json",
           {"n_rows": 100, "accuracy": 64.0, "n_failures": 36,
            "attribution": {"table": [{"cause": "class", "label": "Class evidence "
@@ -65,11 +79,19 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
     assert rows["student"]["overall"] == 64.0 and rows["student"]["lasp_overall"] == 61.0
     assert rows["student"]["tokens"] == 960.0 and rows["student"]["time_s"] == 0.41
     assert rows["teacher_qwen"]["overall"] == 65.0 and rows["teacher_qwen"]["tokens"] is None
-    assert payload["tables"]["encoders"] == []         # its dev file is missing
-    assert "encoder_ablation" in payload["missing"]
+    assert payload["tables"]["encoders"] == []         # its dev file is stale
+    assert "category" in payload["missing"]["encoder_ablation"]["stale"]
     ex = {r["arm"]: r for r in payload["tables"]["executor"]}
-    assert ex["selected"]["dev_cv"] == 63.2 and ex["lasp_raw_softmax"]["dev_cv"] is None
+    assert list(ex) == ["lasp_raw_softmax", "all_softmax", "all_sigmoid", "best",
+                        "all_softmax@50", "all_sigmoid@50", "best@50"]
+    assert ex["best"]["selected"] and not ex["best@50"]["selected"]
+    assert ex["all_sigmoid@50"]["dev"] == 62.5 and ex["all_sigmoid@50"]["category_scale"] == 50
+    dev_fail = payload["tables"]["failures_dev_baseline"]
+    assert dev_fail[0]["n"] == 1140
+    assert payload["tables"]["failure_summary_dev_baseline"]["n_rows"] == 3000
     tex = (tmp_path / "paper" / "tables.tex").read_text()
+    assert r"\label{table:failures_dev_baseline}" in tex and "$n = 1{,}140$" in tex
+    assert r"z-score + best sigmoid/softmax mix (dev)$^*$ & 100" in tex
     assert r"\label{table:parser}" in tex and "65.7" in tex
     assert "ablation" not in payload["missing"]
     assert "Class evidence favours the chosen object & 36" in tex

@@ -11,7 +11,8 @@ __all__ = ["BASELINE_RESOLVER", "COLOR_MODES", "COMBINE_MODES", "CONTROL_FLAGS",
            "FROZEN_RESOLVER", "NORM_MODES", "add_resolver_flags",
            "ResolverConfig", "DEFAULT_RESOLVER", "resolver_metadata",
            "resolver_from_args", "resolver_suffix", "shared_resolver",
-           "load_norm_overrides", "overrides_tuple", "RANKED_SUFFIX"]
+           "load_norm_overrides", "overrides_tuple", "RANKED_SUFFIX",
+           "CATEGORY_SCALE", "load_category_scale", "temper_category"]
 
 
 BASELINE_RESOLVER = {"norm_mode": "softmax", "combine": "sum",
@@ -36,6 +37,11 @@ CONTROL_FLAGS = {**BASELINE_RESOLVER, "color_mode": FROZEN_RESOLVER["color_mode"
 #: so a superlative can be mapped apart from its plain relation.
 RANKED_SUFFIX = "|ranked"
 
+#: CLIP logit scale the category features are built at (LaSP's 100, i.e. CLIP
+#: temperature 0.01). ``ResolverConfig.category_scale`` re-scores them at
+#: another scale when the executor runs.
+CATEGORY_SCALE = 100.0
+
 
 @dataclass(frozen=True)
 class ResolverConfig:
@@ -54,6 +60,10 @@ class ResolverConfig:
     use_rank: bool = FROZEN_RESOLVER["use_rank"]
     ordinal_tau: float = FROZEN_RESOLVER["ordinal_tau"]
     norm_overrides: tuple = ()
+    #: CLIP logit scale of the category term (the inverse softmax temperature
+    #: of head-to-label matching). The features are built at CATEGORY_SCALE;
+    #: another value re-scores them here (see temper_category).
+    category_scale: float = CATEGORY_SCALE
 
     def __post_init__(self):
         object.__setattr__(self, "norm_overrides",
@@ -67,6 +77,9 @@ class ResolverConfig:
             raise ValueError(self.combine)
         if self.color_mode not in COLOR_MODES:
             raise ValueError(self.color_mode)
+        if not float(self.category_scale) > 0:
+            raise ValueError(f"category_scale must be positive, got {self.category_scale}")
+        object.__setattr__(self, "category_scale", float(self.category_scale))
         if not self.ordinal_tau > 0:
             raise ValueError(f"ordinal_tau must be positive, got {self.ordinal_tau}")
 
@@ -109,6 +122,39 @@ def load_norm_overrides(value: str | None) -> tuple:
     if isinstance(data, dict) and "norm_overrides" in data:
         data = data["norm_overrides"]
     return overrides_tuple(data)
+
+
+def load_category_scale(value: str | None) -> float | None:
+    """``category_scale`` of a selection record (mapping_search.py), else None.
+
+    ``value`` is what ``--norm_overrides`` was given: a JSON file or inline JSON.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    if not text.startswith("{"):
+        from pathlib import Path
+        text = Path(value).read_text()
+    data = json.loads(text)
+    scale = data.get("category_scale") if isinstance(data, dict) else None
+    return None if scale is None else float(scale)
+
+
+def temper_category(scores, scale: float, built_at: float = CATEGORY_SCALE):
+    """Category scores built at logit scale ``built_at``, re-scored at ``scale``.
+
+    A category score is a softmax over the scene's objects of
+    ``built_at * cos(head, label)``. Divided by its peak it is
+    ``exp(built_at * (cos - cos_max))``, so the same score at scale ``s`` is the
+    peak-normalised score to the power ``s / built_at``: exact, no features
+    rebuilt. At ``scale == built_at`` the scores are returned untouched (LaSP's
+    own sum-normalised scores included).
+    """
+    if float(scale) == float(built_at):
+        return scores
+    import torch
+    peak = scores.max().clamp_min(torch.finfo(scores.dtype).tiny)
+    return (scores / peak).clamp(0, 1) ** (float(scale) / float(built_at))
 
 
 DEFAULT_RESOLVER = ResolverConfig()

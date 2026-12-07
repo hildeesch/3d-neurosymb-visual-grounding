@@ -181,11 +181,31 @@ def test_best_prefers_fewest_softmax_and_cv_is_consistent(synthetic):
     folds = M.folds_by_scene(rows, 3, 0)
     assert all(folds[r["row_idx"]] == folds[rows[0]["row_idx"]]
                for r in rows if r["scan_id"] == rows[0]["scan_id"])
-    held, per_fold = M.cross_validate(tables, keys, folds, 3)
+    held, per_fold = M.cross_validate({100.0: tables}, keys, folds, 3)
     full = M.global_accuracy(tables, keys)
-    assert held["all_sigmoid"] == full[0]
+    assert held["all_sigmoid"] == full[0] == held["all_sigmoid@100"]
     assert held["all_softmax"] == full[-1]
     assert len(per_fold) == 3
+
+
+def test_scale_selection_prefers_the_first_scale_on_ties():
+    from experiments.executor import mapping_search as M
+    a100, a50 = np.array([5, 7, 6, 7]), np.array([7, 6, 7, 7])
+    assert M.best_over_scales({100.0: a100, 50.0: a50}) == (100.0, 1, 5)
+    assert M.best_over_scales({100.0: a100, 50.0: a50 + 1}) == (50.0, 0, 3)
+    sel = {"norm_overrides": {"near": "zscore"}, "category_scale": 50.0,
+           "per_scale": {"100": {"category_scale": 100.0, "norm_overrides": {}},
+                         "50": {"category_scale": 50.0,
+                                "norm_overrides": {"near": "zscore"}}}}
+    c = M.confirm_configs(sel)
+    assert set(c) == {"lasp_raw_softmax", "all_softmax", "all_sigmoid", "best",
+                      "all_softmax@50", "all_sigmoid@50", "best@50", "selected"}
+    assert c["selected"].category_scale == 50.0 == c["best@50"].category_scale
+    assert c["all_sigmoid"].category_scale == 100.0
+    # an older selection file (no scales) still confirms at 100
+    old = M.confirm_configs({"norm_overrides": {}})
+    assert set(old) == {"lasp_raw_softmax", "all_softmax", "all_sigmoid", "best",
+                        "selected"}
 
 
 def test_search_and_confirm_write_reports(synthetic, tmp_path, monkeypatch):
@@ -218,6 +238,12 @@ def test_search_and_confirm_write_reports(synthetic, tmp_path, monkeypatch):
                    "--confirm-on-test", "--n-boot", "200"]) == 0
     conf = json.loads((tmp_path / "confirm_x.json").read_text())
     assert set(conf["arms"]) == {"lasp_raw_softmax", "all_softmax", "all_sigmoid",
+                                 "best", "all_softmax@50", "all_sigmoid@50", "best@50",
                                  "selected"}
+    assert sel["category_scale"] in (100.0, 50.0) and set(sel["per_scale"]) == {"100", "50"}
+    assert set(report["per_scale"]) == {"100", "50"}
     sel_pp = conf["arms"]["selected"]["accuracy"]["overall"]["accuracy_pp"]
     assert sel_pp == report["dev"]["selected_pp"]     # same rows here
+    for key, ps in report["per_scale"].items():       # each scale's best, same rows
+        arm = "best" if key == "100" else f"best@{key}"
+        assert conf["arms"][arm]["accuracy"]["overall"]["accuracy_pp"] == ps["best_pp"]

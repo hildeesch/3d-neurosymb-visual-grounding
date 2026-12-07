@@ -31,9 +31,9 @@ class FakeCategory:
 def test_default_scale_and_peak():
     enc = FakeCategory()
     out = build.category_scores(enc, "cabinet")
-    assert enc.scales == [build.CATEGORY_LOGIT_SCALE] == [50.0]
+    assert enc.scales == [build.CATEGORY_LOGIT_SCALE] == [100.0]   # LaSP's scale
     assert torch.allclose(out[:2], torch.ones(2))
-    assert torch.allclose(out[2], torch.exp(torch.tensor(50 * (0.90 - 0.95))))
+    assert torch.allclose(out[2], torch.exp(torch.tensor(100 * (0.90 - 0.95))))
 
 
 def test_scale_softens_near_labels():
@@ -72,3 +72,50 @@ def test_peak_norm_does_not_change_shipped_ranking():
                                valid_relations=rel_num.keys(), config=DEFAULT_RESOLVER)
             scores.append(int(torch.argmax(s)))
         assert scores[0] == scores[1], trial
+
+
+def test_executor_scale_equals_features_built_at_that_scale():
+    """Re-scoring peak-normalised scale-100 features at s = building them at s."""
+    from grounding.resolution.config import temper_category
+    enc = FakeCategory()
+    at100 = build.category_scores(enc, "c", logit_scale=100.0)
+    for s in (50.0, 25.0, 150.0):
+        built = build.category_scores(enc, "c", logit_scale=s)
+        assert torch.allclose(temper_category(at100, s), built, rtol=1e-4, atol=1e-6), s
+    assert temper_category(at100, 100.0) is at100
+    lasp = build.category_scores(enc, "c", logit_scale=100.0, norm="sum")
+    assert temper_category(lasp, 100.0) is lasp            # LaSP's own scores untouched
+
+
+def test_resolver_applies_the_executor_scale_to_heads_and_anchors():
+    n, rel_num = 4, {"near": 1}
+    enc = FakeCategory()
+    feats = {"chair": build.category_scores(enc, "chair", logit_scale=100.0),
+             "table": torch.tensor([1e-9, 1e-9, 1.0, 1e-9]),
+             "near": torch.full((n, n), 0.5).fill_diagonal_(0)}
+    program = {"category": "chair", "relations": []}
+    s50 = resolver.parse("", program, feats, torch.arange(n), rel_num=rel_num,
+                         valid_relations=rel_num.keys(),
+                         config=DEFAULT_RESOLVER.updated(category_scale=50.0))
+    built = build.category_scores(enc, "chair", logit_scale=50.0)
+    assert torch.allclose(s50, built, rtol=1e-4, atol=1e-6)
+
+
+def test_extended_features_built_under_other_category_settings_are_stale(tmp_path, monkeypatch):
+    import json
+    from experiments.ablation import cli as C
+    from grounding.resolution.artifacts import sha256
+    tensor, parses = tmp_path / "f.pth", tmp_path / "p.jsonl"
+    tensor.write_bytes(b"x")
+    parses.write_text("{}\n")
+    monkeypatch.setattr(C, "feature_tensor", lambda tree, split: tensor)
+    meta = {"parses": {"sha256": sha256(parses)}, "tensor": {"sha256": sha256(tensor)}}
+    (tmp_path / "f.pth.meta.json").write_text(json.dumps(meta))
+    assert C.features_built_from("baseline", "test", parses)     # LaSP's: no setting
+    assert not C.features_built_from("extended", "test", parses)  # unrecorded: rebuild
+    meta["category"] = dict(build.category_settings(), logit_scale=50.0)
+    (tmp_path / "f.pth.meta.json").write_text(json.dumps(meta))
+    assert not C.features_built_from("extended", "test", parses)  # the old scale 50
+    meta["category"] = build.category_settings()
+    (tmp_path / "f.pth.meta.json").write_text(json.dumps(meta))
+    assert C.features_built_from("extended", "test", parses)

@@ -12,7 +12,7 @@ from grounding.parsing.fields import relation_objects
 from grounding.representation.encoders.ordinal import (
     is_row, membership, ordinal_count_peak, ordinal_peak, rank_of,
 )
-from grounding.resolution.config import DEFAULT_RESOLVER
+from grounding.resolution.config import DEFAULT_RESOLVER, temper_category
 from grounding.resolution.scoring import normalize_concept
 from grounding.resolution.tracing import bind1 as _bind1
 from grounding.resolution.tracing import bind2 as _bind2
@@ -46,7 +46,9 @@ def parse(scan_id, json_obj, all_concepts, valid_ids, *,
 
     final_concept = torch.ones(len(valid_ids), device=DEVICE)
     category = json_obj["category"]
-    appearance = all_concepts[category][valid_ids]
+    # The executor's CLIP logit scale for head-to-label matching (anchors too)
+    appearance = temper_category(all_concepts[category][valid_ids],
+                                 config.category_scale)
 
     if category in ("corner", "middle", "room", "center"):
         return final_concept

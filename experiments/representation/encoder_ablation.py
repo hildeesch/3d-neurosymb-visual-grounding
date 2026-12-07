@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scene-encoder interventions, one at a time, on dev.
 
-The extended representation adds six interventions to LaSP's. Each can be on
+The extended representation adds five interventions to LaSP's. Each can be on
 or off independently:
 
     colour        colour evidence (off: every node's colour removed)
@@ -11,8 +11,12 @@ or off independently:
     rank          ordinal ranks, rank 2+ (off: ranks ignored, as LaSP)
     label_map     heads and labels mapped to ScanNet's cleaned classes
                   (off: raw Nr3D labels)
-    category      category scoring with CLIP logit scale 50, peak-normalised
-                  (off: LaSP's scale 100, sum-normalised)
+
+Category scores are peak-normalised in every arm (the best-matching label
+scores 1; no effect on predictions under the z-score executor). The CLIP logit
+scale of the category term is an executor setting
+(experiments/executor/mapping_search.py), at LaSP's 100 here unless the
+--norm-overrides selection file records another.
 
 ``--mode add`` (default) starts from the BASELINE -- every intervention off --
 and scores the baseline plus each intervention on its own, plus everything on
@@ -29,7 +33,7 @@ close to, but not the same code as, the ablation's ``lasp`` representation
 (which runs LaSP's own encoders and predicate table).
 
 Every arm runs the same parses and executor; arms are scored one after
-another (a category change needs its own features) by the in-process runner
+another (a label-map change needs its own features) by the in-process runner
 (top-k tie-break; a row without a program is a miss). Exact McNemar, bootstrap
 CI, Holm over the arms.
 
@@ -55,13 +59,14 @@ from experiments.ablation import stats as S
 from experiments.executor import runner as R
 from grounding.paths import BASELINE_TREE, REPO_ROOT, RESULTS
 from grounding.resolution.artifacts import git_commit, sha256
-from grounding.resolution.config import DEFAULT_RESOLVER, load_norm_overrides
+from grounding.resolution.config import (CATEGORY_SCALE, DEFAULT_RESOLVER,
+                                         load_category_scale, load_norm_overrides)
 from grounding.resolution.stage2 import guard_split
 
 OUT = RESULTS / "representation" / "encoder_ablation"
 DEFAULT_DEV = "data/parses/dev/nr3d_dev_student_tree_v1_ext.jsonl"
 
-INTERVENTIONS = ("colour", "isolation", "wall", "rank", "label_map", "category")
+INTERVENTIONS = ("colour", "isolation", "wall", "rank", "label_map")
 
 LABELS = {
     "colour": "colour",
@@ -69,7 +74,6 @@ LABELS = {
     "wall": "wall encoder",
     "rank": "ordinal rank",
     "label_map": "ScanNet label map",
-    "category": "category scoring (scale 50, peak)",
 }
 
 
@@ -151,8 +155,6 @@ def category_kwargs(enabled: frozenset) -> dict:
     out = {}
     if "label_map" not in enabled:
         out["labels"] = "raw"
-    if "category" not in enabled:
-        out.update(logit_scale=100.0, norm="sum")
     return out
 
 
@@ -214,7 +216,10 @@ def main(argv=None) -> int:
     rows = R.load_all_rows(args.parses)
     split = R.split_of_parses(args.parses)
     flags, keys = R.strata(rows, split), R.keys_of(rows)
-    config = DEFAULT_RESOLVER.updated(norm_overrides=load_norm_overrides(args.norm_overrides))
+    scale = load_category_scale(args.norm_overrides)
+    config = DEFAULT_RESOLVER.updated(
+        norm_overrides=load_norm_overrides(args.norm_overrides),
+        category_scale=CATEGORY_SCALE if scale is None else scale)
     stats = Counter()
     correct = {}
     for arm, enabled in arms.items():
@@ -246,7 +251,8 @@ def main(argv=None) -> int:
               "parses": {"path": args.parses, "sha256": sha256(REPO_ROOT / args.parses)},
               "split": split, "n_rows": len(rows), "excluded": dict(stats),
               "executor": {"norm_mode": config.norm_mode,
-                           "norm_overrides": dict(config.norm_overrides)},
+                           "norm_overrides": dict(config.norm_overrides),
+                           "category_scale": config.category_scale},
               "conventions": ("delta = arm - baseline" if args.mode == "add"
                               else "delta = full - arm")
                              + "; positive = the intervention helps; exact "

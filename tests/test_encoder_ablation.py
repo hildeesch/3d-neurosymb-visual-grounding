@@ -39,11 +39,9 @@ def test_arms_and_settings():
     rem = E.arms_for("remove", only=["colour"])
     assert set(rem) == {"full", "-colour"}
     assert rem["-colour"] == frozenset(E.INTERVENTIONS) - {"colour"}
-    assert E.category_kwargs(frozenset()) == {"labels": "raw", "logit_scale": 100.0,
-                                              "norm": "sum"}
-    assert E.category_kwargs(frozenset({"label_map"})) == {"logit_scale": 100.0,
-                                                           "norm": "sum"}
-    assert E.category_kwargs(frozenset({"label_map", "category"})) == {}
+    assert "category" not in E.INTERVENTIONS          # an executor setting now
+    assert E.category_kwargs(frozenset()) == {"labels": "raw"}
+    assert E.category_kwargs(frozenset({"label_map"})) == {}
     out = E.rewrite(PROGRAM, frozenset({"isolation"}))
     assert "color" not in out and out["relations"][0]["relation_name"] == "isolated"
     assert E.rewrite(None, frozenset()) is None

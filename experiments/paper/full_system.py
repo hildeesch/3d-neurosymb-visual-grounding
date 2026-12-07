@@ -10,9 +10,10 @@ Three components, each at its full or its baseline level:
                     lasp representation and executor that cell IS LaSP
                     without its VLM step
     representation  full: extended (all new scene encoders)   baseline: lasp
-    executor        full: the dev-selected sigmoid/softmax mapping if its
-                    cross-validated dev accuracy beats all-sigmoid, else
-                    all-sigmoid (thesis), unless --full-executor
+    executor        full: the dev selection (sigmoid/softmax mapping and CLIP
+                    logit scale of the category term) if its cross-validated
+                    dev accuracy beats all-sigmoid at scale 100, else
+                    all-sigmoid at 100 (thesis), unless --full-executor
                     baseline: LaSP's softmax
 
 That is a 2^3 design (8 cells, all on test). This script reads the cells the
@@ -113,7 +114,8 @@ def best_executor(parser: str) -> tuple[str, dict | None]:
     cv = report["cross_validation"]
     choice = "selected" if cv["selected_pp"] > cv["all_sigmoid_pp"] else "thesis"
     return choice, {"cv_selected_pp": cv["selected_pp"], "cv_all_sigmoid_pp":
-                    cv["all_sigmoid_pp"], "softmax": report["selected"]["softmax"]}
+                    cv["all_sigmoid_pp"], "softmax": report["selected"]["softmax"],
+                    "category_scale": report["selected"].get("category_scale", 100.0)}
 
 
 def resolve(full_parser=None, baseline_parser=None, full_executor=None) -> dict:

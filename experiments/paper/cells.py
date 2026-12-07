@@ -22,11 +22,12 @@ from types import SimpleNamespace
 from grounding.paths import REPO_ROOT
 from grounding.representation.features import get_all_colors
 from grounding.resolution import engine
-from grounding.resolution.config import (BASELINE_RESOLVER, DEFAULT_RESOLVER,
-                                         FROZEN_RESOLVER, load_norm_overrides)
+from grounding.resolution.config import (BASELINE_RESOLVER, CATEGORY_SCALE,
+                                         DEFAULT_RESOLVER, FROZEN_RESOLVER,
+                                         load_category_scale, load_norm_overrides)
 
 __all__ = ["REPRESENTATIONS", "EXECUTORS", "SELECTED_MAPPING", "norm_of",
-           "overrides_of", "cell_tree", "wanted_concepts", "cell_tag"]
+           "overrides_of", "scale_of", "cell_tree", "wanted_concepts", "cell_tag"]
 
 #: representation level -> execution tree
 REPRESENTATIONS = {"extended": "extended", "lasp": "baseline"}
@@ -47,17 +48,27 @@ def overrides_of(executor: str, selection: str | None = None) -> tuple:
     return load_norm_overrides(path)
 
 
+def scale_of(executor: str, selection: str | None = None) -> float:
+    """CLIP logit scale of the category term: the selection's, else 100."""
+    if executor != "selected":
+        return CATEGORY_SCALE
+    scale = load_category_scale(selection or str(REPO_ROOT / SELECTED_MAPPING))
+    return CATEGORY_SCALE if scale is None else scale
+
+
 def cell_tree(representation: str, executor: str, selection: str | None = None):
     """A tree namespace whose ``parse`` is the traceable resolver of this cell."""
     tree_name = REPRESENTATIONS[representation]
     norm, overrides = norm_of(executor), overrides_of(executor, selection)
+    scale = scale_of(executor, selection)
     if tree_name == "extended":
-        config = DEFAULT_RESOLVER.updated(norm_mode=norm, norm_overrides=overrides)
+        config = DEFAULT_RESOLVER.updated(norm_mode=norm, norm_overrides=overrides,
+                                          category_scale=scale)
         return engine.tree(config, "extended")
     base = engine.tree(representation="baseline")
     with engine.inside_tree("baseline"):
         from src.eval.eval_nr3d import thesis_parse
-    scorer, _config = thesis_parse(norm, overrides)
+    scorer, _config = thesis_parse(norm, overrides, scale)
     return SimpleNamespace(**{**vars(base), "parse": scorer})
 
 

@@ -154,6 +154,11 @@ def features_built_from(tree: str, split: str, parses: Path) -> bool:
     if not tensor.exists() or not meta.exists():
         return False
     recorded = json.loads(meta.read_text())
+    if tree == "extended":
+        # Built under other category settings (e.g. the earlier CLIP scale 50)
+        from grounding.representation.build import category_settings
+        if recorded.get("category") != category_settings():
+            return False
     return (recorded.get("parses", {}).get("sha256") == sha256(parses)
             and recorded.get("tensor", {}).get("sha256") == sha256(tensor))
 

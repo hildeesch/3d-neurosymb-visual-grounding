@@ -16,22 +16,32 @@ from grounding.representation.encoders.color import ColorConcept
 from grounding.representation.encoders.isolation import Isolated
 from grounding.representation.label_map import map_label
 from grounding.representation.vocabulary import ROOM_CONCEPTS, Vocabulary
+from grounding.resolution.config import CATEGORY_SCALE
 
 __all__ = ["build_scene_features", "CATEGORY_LOGIT_SCALE", "CATEGORY_NORM",
-           "category_scores"]
+           "category_scores", "category_settings"]
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-#: CLIP logit scale for head-to-label matching. LaSP uses 100; a smaller scale is
-#: a softer softmax, so labels close to the head word (cabinet vs kitchen
-#: cabinets) keep more evidence. GROUNDING_CATEGORY_LOGIT_SCALE overrides it.
-CATEGORY_LOGIT_SCALE = float(os.environ.get("GROUNDING_CATEGORY_LOGIT_SCALE", 50.0))
+#: CLIP logit scale the category features are built at: LaSP's 100. Another
+#: scale is an executor setting (ResolverConfig.category_scale), applied to
+#: these peak-normalised scores exactly. GROUNDING_CATEGORY_LOGIT_SCALE
+#: overrides it for diagnostics only.
+CATEGORY_LOGIT_SCALE = float(os.environ.get("GROUNDING_CATEGORY_LOGIT_SCALE",
+                                            CATEGORY_SCALE))
 
 #: How the category scores are normalised over the scene's objects:
 #: "peak" divides by the highest score, so the best-matching label scores 1 and
 #: the score reads as membership; "sum" keeps LaSP's softmax, which sums to 1.
 #: GROUNDING_CATEGORY_NORM overrides it.
 CATEGORY_NORM = os.environ.get("GROUNDING_CATEGORY_NORM", "peak")
+
+
+def category_settings() -> dict:
+    """What decides the category features' values (recorded next to a tensor)."""
+    from grounding.representation.label_map import current_column
+    return {"logit_scale": CATEGORY_LOGIT_SCALE, "norm": CATEGORY_NORM,
+            "labels": current_column()}
 
 
 def category_scores(category_concept, name, *, logit_scale=None, norm=None):

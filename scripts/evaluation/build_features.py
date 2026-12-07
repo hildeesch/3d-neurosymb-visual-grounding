@@ -68,6 +68,11 @@ def write_meta(rep: str, parses: Path, tensor: Path, split: str, label: str,
         # means the tree's own default was used.
         "settings": dict(scales),
     }
+    if rep == "extended":
+        # The category matcher's settings (scale, normalisation, label map):
+        # a tensor built under other settings is stale for this process
+        from grounding.representation.build import category_settings
+        meta["category"] = category_settings()
     meta_path = Path(str(tensor) + ".meta.json")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
     return meta_path

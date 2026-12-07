@@ -145,7 +145,7 @@ def parse(scan_id, json_obj, all_concepts, valid_ids):
     return final_concept
 
 
-def thesis_parse(norm_mode, norm_overrides=()):
+def thesis_parse(norm_mode, norm_overrides=(), category_scale=None):
     """The thesis resolver over LaSP's own vocabulary and feature tensors.
 
     Opt-in (``--executor thesis``) for the representation ablation: the scene
@@ -157,11 +157,14 @@ def thesis_parse(norm_mode, norm_overrides=()):
     ``norm_mode="softmax"`` this reproduces ``parse`` above exactly
     (tests/test_executor_equivalence.py).
     """
-    from grounding.resolution.config import DEFAULT_RESOLVER
+    from grounding.resolution.config import CATEGORY_SCALE, DEFAULT_RESOLVER
     from grounding.resolution.resolver import parse as resolver_parse
 
-    config = DEFAULT_RESOLVER.updated(norm_mode=norm_mode, use_rank=False,
-                                      norm_overrides=norm_overrides)
+    # category_scale other than 100 re-scores LaSP's category softmax after
+    # peak normalisation (grounding.resolution.config.temper_category)
+    config = DEFAULT_RESOLVER.updated(
+        norm_mode=norm_mode, use_rank=False, norm_overrides=norm_overrides,
+        category_scale=CATEGORY_SCALE if category_scale is None else category_scale)
 
     def scorer(scan_id, json_obj, all_concepts, valid_ids):
         return resolver_parse(scan_id, json_obj, all_concepts, valid_ids,
@@ -275,9 +278,12 @@ def eval_nr3d(args):
                           load_points=False)
     scorer = parse
     if getattr(args, "executor", "lasp") == "thesis":
-        from grounding.resolution.config import load_norm_overrides
+        from grounding.resolution.config import load_category_scale, load_norm_overrides
+        overrides_arg = getattr(args, "norm_overrides", None)
+        scale = getattr(args, "category_scale", None)
         scorer, config = thesis_parse(
-            args.norm_mode, load_norm_overrides(getattr(args, "norm_overrides", None)))
+            args.norm_mode, load_norm_overrides(overrides_arg),
+            load_category_scale(overrides_arg) if scale is None else scale)
         print(f"executor: thesis resolver on LaSP features ({config})")
     all_features = torch.load(args.features_path, map_location=DEVICE, weights_only=False)
     
@@ -418,6 +424,10 @@ if __name__ == "__main__":
                         help="with --executor thesis only: per-relation "
                              "normalisation, inline JSON or a JSON file; see "
                              "grounding.resolution.config.load_norm_overrides")
+    parser.add_argument("--category_scale", type=float, default=None,
+                        help="with --executor thesis only: CLIP logit scale of the "
+                             "category term (default: the --norm_overrides "
+                             "selection file's, else LaSP's 100)")
     
     args = parser.parse_args()
     eval_nr3d(args)

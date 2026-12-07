@@ -86,6 +86,15 @@ class Inputs:
             self.used[key] = _rel(path)
         return data
 
+    def stale(self, key, path: Path, command: str, reason: str):
+        """A result file that exists but predates a change: rerun it."""
+        self.used.pop(key, None)
+        self.missing[key] = {"path": _rel(path), "command": command, "stale": reason}
+        return None
+
+
+#: GPT-4o with LaSP's prompt on the dev rows (experiments/parser_adaptation/lasp_gpt4o_dev.py)
+LASP_DEV_PARSES = "data/parses/dev/nr3d_dev_lasp_gpt4o.jsonl"
 
 #: Fixed cause numbers, shared by the failure table and the ablation table
 CAUSE_NUMBER = {c: f"C{i}" for i, c in enumerate(
@@ -157,18 +166,36 @@ def gather(args) -> tuple[dict, Inputs]:
     data["dev_parses"] = inp.get(
         "dev_parses", REPO_ROOT / (str(dev) + ".meta.json"),
         f"python -m experiments.parser_adaptation.checkpoint_parses --arm {fp}")
-    data["search"] = inp.get(
-        "executor_search", RESULTS / "executor" / f"search_{dev.stem}.json",
-        f"python -m experiments.executor.mapping_search search --parses {dev}")
-    data["confirm"] = inp.get(
-        "executor_confirm", RESULTS / "executor" / f"confirm_{full.stem}.json",
-        f"python -m experiments.executor.mapping_search confirm --confirm-on-test "
-        f"--parses {full}")
+    search_path = RESULTS / "executor" / f"search_{dev.stem}.json"
+    search_cmd = f"python -m experiments.executor.mapping_search search --parses {dev}"
+    data["search"] = inp.get("executor_search", search_path, search_cmd)
+    if data["search"] and "per_scale" not in data["search"]:
+        data["search"] = inp.stale("executor_search", search_path, search_cmd,
+                                   "made before the CLIP logit scale was an executor setting")
+    confirm_path = RESULTS / "executor" / f"confirm_{full.stem}.json"
+    confirm_cmd = (f"python -m experiments.executor.mapping_search confirm "
+                   f"--confirm-on-test --parses {full}")
+    data["confirm"] = inp.get("executor_confirm", confirm_path, confirm_cmd)
+    if data["confirm"] and "best" not in data["confirm"].get("arms", {}):
+        data["confirm"] = inp.stale("executor_confirm", confirm_path, confirm_cmd,
+                                    "made before the CLIP logit scale was an executor setting")
     overrides = (" --norm-overrides artifacts/results/executor/selection.json"
                  if args.executor == "selected" else "")
-    data["encoders"] = inp.get(
-        "encoder_ablation", RESULTS / "representation" / "encoder_ablation" / f"{dev.stem}.json",
-        f"python -m experiments.representation.encoder_ablation --parses {dev}{overrides}")
+    enc_path = RESULTS / "representation" / "encoder_ablation" / f"{dev.stem}.json"
+    enc_cmd = f"python -m experiments.representation.encoder_ablation --parses {dev}{overrides}"
+    data["encoders"] = inp.get("encoder_ablation", enc_path, enc_cmd)
+    if data["encoders"] and "+category" in data["encoders"].get("arms", {}):
+        data["encoders"] = inp.stale("encoder_ablation", enc_path, enc_cmd,
+                                     "still has the category arm (now an executor setting); "
+                                     "its 'all' arm includes CLIP scale 50")
+    # Failure causes of the baseline (LaSP) on dev, before any intervention
+    lasp_dev = Path(LASP_DEV_PARSES)
+    data["failures_dev_baseline"] = inp.get(
+        "failures_dev_baseline",
+        RESULTS / "error_analysis" / f"{lasp_dev.stem}__lasp__lasp" / "report.json",
+        f"python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP's parsing "
+        f"prompt>   # then:\n  python -m experiments.error_analysis.categorise "
+        f"--parses {lasp_dev} --representation lasp --executor lasp")
     name = full.stem if args.executor == "thesis" else f"{full.stem}__extended__{args.executor}"
     data["failures"] = inp.get(
         "failures", RESULTS / "error_analysis" / name / "report.json",
@@ -254,19 +281,31 @@ def encoder_table(data, args) -> list[dict]:
 
 
 def executor_table(data) -> list[dict]:
+    """LaSP's softmax, then per CLIP logit scale: all-softmax, all-sigmoid and
+    that scale's best mapping on dev. ``selected`` marks the dev choice."""
     s, c = data.get("search"), data.get("confirm")
-    names = [("lasp_raw_softmax", "LaSP softmax (no z-score)"),
-             ("all_softmax", "z-score + softmax, all conditions"),
-             ("all_sigmoid", "z-score + sigmoid, all conditions"),
-             ("selected", "z-score + best sigmoid/softmax mix (dev)")]
-    dev_key = {"lasp_raw_softmax": "lasp_raw_softmax_pp", "all_softmax": "all_softmax_pp",
-               "all_sigmoid": "all_sigmoid_pp", "selected": "selected_pp"}
+    per_scale = (s or {}).get("per_scale") or {"100": {"category_scale": 100.0}}
+    chosen = (s or {}).get("selected", {})
+    chosen_scale = chosen.get("category_scale")
+    names = [("lasp_raw_softmax", "LaSP softmax (no z-score)", 100.0,
+              (s or {}).get("dev", {}).get("lasp_raw_softmax_pp"))]
+    for key, ps in per_scale.items():
+        scale = float(ps["category_scale"])
+        tag = "" if scale == 100.0 else f"@{key}"
+        names += [(f"all_softmax{tag}", "z-score + softmax, all conditions", scale,
+                   ps.get("all_softmax_pp")),
+                  (f"all_sigmoid{tag}", "z-score + sigmoid, all conditions", scale,
+                   ps.get("all_sigmoid_pp")),
+                  (f"best{tag}", "z-score + best sigmoid/softmax mix (dev)", scale,
+                   ps.get("best_pp"))]
     rows = []
-    for arm, label in names:
-        row = {"arm": arm, "label": label,
-               "dev": (s or {}).get("dev", {}).get(dev_key[arm]),
-               "dev_cv": (s or {}).get("cross_validation", {}).get(dev_key[arm])
-               if arm != "lasp_raw_softmax" else None}
+    for arm, label, scale, dev in names:
+        selected = (arm.startswith("best") and chosen_scale is not None
+                    and float(chosen_scale) == scale)
+        row = {"arm": arm, "label": label, "category_scale": scale, "dev": dev,
+               "selected": selected,
+               "softmax": per_scale.get(f"{scale:g}", {}).get("best_softmax")
+               if arm.startswith("best") else None}
         if c and arm in c["arms"]:
             e = c["arms"][arm]
             row.update({f"test_{k}": e["accuracy"][k]["accuracy_pp"] for k in STRATA})
@@ -303,6 +342,11 @@ def failure_rows(data) -> tuple[list[dict], dict]:
                           "terms_favouring_chosen": att.get("terms_favouring_chosen"),
                           "rebuild_mismatches": att.get("rebuild_mismatches"),
                           "oracle_head_check": att.get("oracle_head_check")}
+
+
+def failure_rows_dev_baseline(data) -> tuple[list[dict], dict]:
+    """Failure causes of LaSP (its GPT-4o parses, encoders, executor) on dev."""
+    return failure_rows({"failures": data.get("failures_dev_baseline")})
 
 
 # --- rendering ----------------------------------------------------------------------
@@ -344,14 +388,17 @@ def render_md(t, inp, args) -> str:
     ex = t["executor"]
     cols = ["dev", *[f"test_{k}" for k in STRATA]]
     marks = {c: best_marks([r.get(c) for r in ex]) for c in cols}
-    L += md_table(["Mapping", "Dev", *[f"Test {h}" for h in STRATA_HEAD],
-                   "Δ vs all-sigmoid", "p"],
-                  [[r["label"], *[bold(fmt(r.get(c)), marks[c][i], tex=False) for c in cols],
+    L += md_table(["Mapping", "CLIP scale", "Dev", *[f"Test {h}" for h in STRATA_HEAD],
+                   "Δ vs all-sigmoid (100)", "p"],
+                  [[r["label"] + (" ← selected" if r.get("selected") else ""),
+                    f"{r['category_scale']:g}",
+                    *[bold(fmt(r.get(c)), marks[c][i], tex=False) for c in cols],
                     fmt(r.get("delta"), signed=True), p_fmt(r.get("p"))]
                    for i, r in enumerate(ex)])
-    if t.get("selected_softmax") is not None:
-        L += ["", f"Best mix (dev): softmax on {', '.join(t['selected_softmax']) or 'none'}; "
-              "sigmoid on every other relation."]
+    for r in ex:
+        if r["arm"].startswith("best") and r.get("softmax") is not None:
+            L += ["", f"Best mix at CLIP scale {r['category_scale']:g} (dev): softmax on "
+                  f"{', '.join(r['softmax']) or 'none'}; sigmoid on every other relation."]
     fs = t.get("full_system") or {}
     if fs.get("configurations"):
         L += ["", "## Full system: interactions (test)", "",
@@ -380,10 +427,23 @@ def render_md(t, inp, args) -> str:
                   [[CAUSE_NUMBER[r["cause"]], r["label"], str(r["n"]),
                     fmt(r["pct_of_failures"]), fmt(r["pct_of_rows"])]
                    for r in t["failures"] if r["cause"] != "unexplained" or r["n"]])
+    L += ["", "## Causes of the baseline's dev failures (LaSP: GPT-4o parses, LaSP "
+          "encoders and executor; before any intervention)", ""]
+    f = t.get("failure_summary_dev_baseline") or {}
+    if f:
+        L += [f"{f['n_failures']} failures of {f['n_rows']} rows "
+              f"(accuracy {f['accuracy']}%).", ""]
+    L += md_table(["#", "Cause", "n", "% failures", "% rows"],
+                  [[CAUSE_NUMBER[r["cause"]], r["label"], str(r["n"]),
+                    fmt(r["pct_of_failures"]), fmt(r["pct_of_rows"])]
+                   for r in t.get("failures_dev_baseline", [])
+                   if r["cause"] != "unexplained" or r["n"]])
     if inp.missing:
         L += ["", "## Missing inputs", ""]
         for key, m in inp.missing.items():
-            L += [f"- {key}: `{m['path']}`", f"  `{m['command']}`"]
+            L += [f"- {key}: `{m['path']}`"
+                  + (f" (stale: {m['stale']})" if m.get("stale") else ""),
+                  *[f"  `{line.strip()}`" for line in m["command"].split("\n")]]
     return "\n".join(L) + "\n"
 
 
@@ -498,11 +558,18 @@ def render_tex(t, args) -> str:
     cols = ("dev", "test_overall")
     marks = {c: best_marks([r.get(c) for r in ex]) for c in cols}
     L += [r"\begin{table}[t]", r"\centering",
-          r"\caption{Executor calibration: accuracy (\%) on Nr3D dev and test.}",
-          r"\label{table:executor}", r"\begin{tabular}{lrr}", r"\toprule",
-          r"Mapping & Dev & Test \\", r"\midrule"]
+          r"\caption{Executor calibration: accuracy (\%) on Nr3D dev and test. "
+          r"$s$: CLIP logit scale of the category term (inverse softmax temperature; "
+          r"LaSP uses 100). $^*$Selected on dev.}",
+          r"\label{table:executor}", r"\begin{tabular}{lrrr}", r"\toprule",
+          r"Mapping & $s$ & Dev & Test \\", r"\midrule"]
+    prev = None
     for i, r in enumerate(ex):
-        L.append(" & ".join([tex_escape(r["label"]),
+        if prev is not None and r["category_scale"] != prev and r["arm"] != "lasp_raw_softmax":
+            L.append(r"\midrule")
+        prev = r["category_scale"]
+        L.append(" & ".join([tex_escape(r["label"]) + ("$^*$" if r.get("selected") else ""),
+                             f"{r['category_scale']:g}",
                              *[bold(fmt(r.get(c)), marks[c][i]) for c in cols]]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
 
@@ -586,6 +653,25 @@ def render_tex(t, args) -> str:
         L.append(" & ".join([CAUSE_NUMBER[r["cause"]], tex_escape(r["label"]), str(r["n"]),
                              fmt(r["pct_of_failures"], 1)]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+
+    # Table: failure causes of the baseline on dev (before the interventions)
+    f = t.get("failure_summary_dev_baseline") or {}
+    n_fail = f.get("n_failures")
+    L += [r"\begin{table}[t]", r"\centering",
+          r"\caption{Cause of each grounding failure of the baseline, LaSP without "
+          r"its VLM step (GPT-4o with LaSP's prompt, LaSP's encoders and executor), "
+          r"on Nr3D dev"
+          + (f" ($n = {n_fail:,}$)".replace(",", "{,}") if n_fail else "")
+          + r". Causes as in Table~\ref{table:failures}.}",
+          r"\label{table:failures_dev_baseline}", r"\small",
+          r"\begin{tabular}{@{}llrr@{}}",
+          r"\toprule", r"\# & Cause & $n$ & \% \\", r"\midrule"]
+    for r in t.get("failures_dev_baseline", []):
+        if r["cause"] == "unexplained" and r["n"] == 0:
+            continue
+        L.append(" & ".join([CAUSE_NUMBER[r["cause"]], tex_escape(r["label"]), str(r["n"]),
+                             fmt(r["pct_of_failures"], 1)]) + r" \\")
+    L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
     return "\n".join(L)
 
 
@@ -615,11 +701,13 @@ def main(argv=None) -> int:
         inp.missing.setdefault(m["key"], {"path": m["path"], "command": m["command"]})
     singles, effects = ablation_rows(data)
     failures, failure_summary = failure_rows(data)
+    failures_dev, failure_summary_dev = failure_rows_dev_baseline(data)
     tables = {"parser": parser_table(data, args), "encoders": encoder_table(data, args),
               "executor": executor_table(data), "ablation": singles, "effects": effects,
               "failures": failures, "failure_summary": failure_summary,
-              "full_system": study,
-              "selected_softmax": (data.get("search") or {}).get("selected", {}).get("softmax")}
+              "failures_dev_baseline": failures_dev,
+              "failure_summary_dev_baseline": failure_summary_dev,
+              "full_system": study}
     out = args.out if args.out.is_absolute() else REPO_ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
     md = render_md(tables, inp, args)
