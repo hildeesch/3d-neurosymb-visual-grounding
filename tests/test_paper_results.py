@@ -62,7 +62,7 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
     # an encoder run from before the CLIP scale moved to the executor: stale
     write(res / "representation" / "encoder_ablation" / "nr3d_dev_student_tree_v1_ext.json",
           {"arms": {"baseline": {}, "+category": {}}})
-    write(res / "error_analysis" / "nr3d_dev_lasp_gpt4o__lasp__lasp" / "report.json",
+    write(res / "error_analysis" / "nr3d_test_lasp_gpt4o__lasp__lasp" / "report.json",
           {"n_rows": 3000, "accuracy": 62.0, "n_failures": 1140,
            "attribution": {"table": [{"cause": "conditions", "label": "Conditions "
                                       "favour the chosen object", "n": 1140,
@@ -86,11 +86,11 @@ def test_tables_from_inputs_and_missing(tmp_path, monkeypatch):
                         "all_softmax@50", "all_sigmoid@50", "best@50"]
     assert ex["best"]["selected"] and not ex["best@50"]["selected"]
     assert ex["all_sigmoid@50"]["dev"] == 62.5 and ex["all_sigmoid@50"]["category_scale"] == 50
-    dev_fail = payload["tables"]["failures_dev_baseline"]
-    assert dev_fail[0]["n"] == 1140
-    assert payload["tables"]["failure_summary_dev_baseline"]["n_rows"] == 3000
+    base_fail = payload["tables"]["failures_baseline"]
+    assert base_fail[0]["n"] == 1140
+    assert payload["tables"]["failure_summary_baseline"]["n_rows"] == 3000
     tex = (tmp_path / "paper" / "tables.tex").read_text()
-    assert r"\label{table:failures_dev_baseline}" in tex and "$n = 1{,}140$" in tex
+    assert r"\label{table:failures_baseline}" in tex and "$n = 1{,}140$" in tex
     assert r"z-score + best sigmoid/softmax mix (dev)$^*$ & 100" in tex
     assert r"\label{table:parser}" in tex and "65.7" in tex
     assert "ablation" not in payload["missing"]

@@ -365,12 +365,9 @@ python -m experiments.efficiency.grounding_time --arm teacher_qwen_coder --note 
 python -m experiments.parser_adaptation.import_lasp_parses
 python -m experiments.ablation run --parsers lasp_gpt4o
 
-# 3c LaSP's parser on dev (GPT-4o with LaSP's own prompt from a LaSP checkout;
-#   needs OPENAI_API_KEY) and the baseline's failure causes on dev
-python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP prompt> --limit 20
-python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP prompt>
-python -m experiments.error_analysis.categorise \
-    --parses data/parses/dev/nr3d_dev_lasp_gpt4o.jsonl --representation lasp --executor lasp
+# 3c the baseline's failure causes on test (before any intervention)
+python -m experiments.error_analysis.categorise --confirm-on-test \
+    --parses data/parses/test/nr3d_test_lasp_gpt4o.jsonl --representation lasp --executor lasp
 
 # 4 [train] dev parses of the full-system parser (FULL = best student on dev;
 #   python -m experiments.paper.full_system prints which one it is)

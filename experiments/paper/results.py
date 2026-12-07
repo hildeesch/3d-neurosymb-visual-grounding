@@ -93,9 +93,6 @@ class Inputs:
         return None
 
 
-#: GPT-4o with LaSP's prompt on the dev rows (experiments/parser_adaptation/lasp_gpt4o_dev.py)
-LASP_DEV_PARSES = "data/parses/dev/nr3d_dev_lasp_gpt4o.jsonl"
-
 #: Fixed cause numbers, shared by the failure table and the ablation table
 CAUSE_NUMBER = {c: f"C{i}" for i, c in enumerate(
     ("no_program", "execution_error", "tie", "class", "conditions",
@@ -188,19 +185,19 @@ def gather(args) -> tuple[dict, Inputs]:
         data["encoders"] = inp.stale("encoder_ablation", enc_path, enc_cmd,
                                      "still has the category arm (now an executor setting); "
                                      "its 'all' arm includes CLIP scale 50")
-    # Failure causes of the baseline (LaSP) on dev, before any intervention
-    lasp_dev = Path(LASP_DEV_PARSES)
-    data["failures_dev_baseline"] = inp.get(
-        "failures_dev_baseline",
-        RESULTS / "error_analysis" / f"{lasp_dev.stem}__lasp__lasp" / "report.json",
-        f"python -m experiments.parser_adaptation.lasp_gpt4o_dev --prompt <LaSP's parsing "
-        f"prompt>   # then:\n  python -m experiments.error_analysis.categorise "
-        f"--parses {lasp_dev} --representation lasp --executor lasp")
     name = full.stem if args.executor == "thesis" else f"{full.stem}__extended__{args.executor}"
     data["failures"] = inp.get(
         "failures", RESULTS / "error_analysis" / name / "report.json",
         f"python -m experiments.error_analysis.categorise --confirm-on-test "
         f"--oracle-head --parses {full} --executor {args.executor}")
+    # Failure causes of the baseline (LaSP: its GPT-4o parses, encoders and
+    # executor) on test, before any intervention -- the baseline cell's report
+    base = D.parses_for(args.baseline_parser, not args.no_grammar)
+    data["failures_baseline"] = inp.get(
+        "failures_baseline",
+        RESULTS / "error_analysis" / f"{Path(base).stem}__lasp__lasp" / "report.json",
+        f"python -m experiments.error_analysis.categorise --confirm-on-test "
+        f"--parses {base} --representation lasp --executor lasp")
     return data, inp
 
 
@@ -344,9 +341,9 @@ def failure_rows(data) -> tuple[list[dict], dict]:
                           "oracle_head_check": att.get("oracle_head_check")}
 
 
-def failure_rows_dev_baseline(data) -> tuple[list[dict], dict]:
-    """Failure causes of LaSP (its GPT-4o parses, encoders, executor) on dev."""
-    return failure_rows({"failures": data.get("failures_dev_baseline")})
+def failure_rows_baseline(data) -> tuple[list[dict], dict]:
+    """Failure causes of the baseline (LaSP's parses, encoders, executor) on test."""
+    return failure_rows({"failures": data.get("failures_baseline")})
 
 
 # --- rendering ----------------------------------------------------------------------
@@ -427,16 +424,16 @@ def render_md(t, inp, args) -> str:
                   [[CAUSE_NUMBER[r["cause"]], r["label"], str(r["n"]),
                     fmt(r["pct_of_failures"]), fmt(r["pct_of_rows"])]
                    for r in t["failures"] if r["cause"] != "unexplained" or r["n"]])
-    L += ["", "## Causes of the baseline's dev failures (LaSP: GPT-4o parses, LaSP "
+    L += ["", "## Causes of the baseline's test failures (LaSP: its GPT-4o parses, "
           "encoders and executor; before any intervention)", ""]
-    f = t.get("failure_summary_dev_baseline") or {}
+    f = t.get("failure_summary_baseline") or {}
     if f:
         L += [f"{f['n_failures']} failures of {f['n_rows']} rows "
               f"(accuracy {f['accuracy']}%).", ""]
     L += md_table(["#", "Cause", "n", "% failures", "% rows"],
                   [[CAUSE_NUMBER[r["cause"]], r["label"], str(r["n"]),
                     fmt(r["pct_of_failures"]), fmt(r["pct_of_rows"])]
-                   for r in t.get("failures_dev_baseline", [])
+                   for r in t.get("failures_baseline", [])
                    if r["cause"] != "unexplained" or r["n"]])
     if inp.missing:
         L += ["", "## Missing inputs", ""]
@@ -654,19 +651,19 @@ def render_tex(t, args) -> str:
                              fmt(r["pct_of_failures"], 1)]) + r" \\")
     L += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
 
-    # Table: failure causes of the baseline on dev (before the interventions)
-    f = t.get("failure_summary_dev_baseline") or {}
+    # Table: failure causes of the baseline on test (before the interventions)
+    f = t.get("failure_summary_baseline") or {}
     n_fail = f.get("n_failures")
     L += [r"\begin{table}[t]", r"\centering",
           r"\caption{Cause of each grounding failure of the baseline, LaSP without "
-          r"its VLM step (GPT-4o with LaSP's prompt, LaSP's encoders and executor), "
-          r"on Nr3D dev"
+          r"its VLM step (its released GPT-4o programs, encoders and executor), "
+          r"on Nr3D test"
           + (f" ($n = {n_fail:,}$)".replace(",", "{,}") if n_fail else "")
           + r". Causes as in Table~\ref{table:failures}.}",
-          r"\label{table:failures_dev_baseline}", r"\small",
+          r"\label{table:failures_baseline}", r"\small",
           r"\begin{tabular}{@{}llrr@{}}",
           r"\toprule", r"\# & Cause & $n$ & \% \\", r"\midrule"]
-    for r in t.get("failures_dev_baseline", []):
+    for r in t.get("failures_baseline", []):
         if r["cause"] == "unexplained" and r["n"] == 0:
             continue
         L.append(" & ".join([CAUSE_NUMBER[r["cause"]], tex_escape(r["label"]), str(r["n"]),
@@ -696,17 +693,18 @@ def main(argv=None) -> int:
                                           args.full_executor)
     args.full_parser = study["levels"]["parser"]["full"]
     args.executor = study["levels"]["executor"]["full"]
+    args.baseline_parser = study["levels"]["parser"]["baseline"]
     data, inp = gather(args)
     for m in fs_missing:
         inp.missing.setdefault(m["key"], {"path": m["path"], "command": m["command"]})
     singles, effects = ablation_rows(data)
     failures, failure_summary = failure_rows(data)
-    failures_dev, failure_summary_dev = failure_rows_dev_baseline(data)
+    failures_base, failure_summary_base = failure_rows_baseline(data)
     tables = {"parser": parser_table(data, args), "encoders": encoder_table(data, args),
               "executor": executor_table(data), "ablation": singles, "effects": effects,
               "failures": failures, "failure_summary": failure_summary,
-              "failures_dev_baseline": failures_dev,
-              "failure_summary_dev_baseline": failure_summary_dev,
+              "failures_baseline": failures_base,
+              "failure_summary_baseline": failure_summary_base,
               "full_system": study}
     out = args.out if args.out.is_absolute() else REPO_ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
